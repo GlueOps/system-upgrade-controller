@@ -12,6 +12,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	"github.com/rancher/system-upgrade-controller/e2e/framework"
 	upgradeapi "github.com/rancher/system-upgrade-controller/pkg/apis/upgrade.cattle.io"
@@ -170,6 +171,56 @@ var _ = Describe("Plan Window", Label("window"), func() {
 		return created
 	}
 
+	// A pod running holdScript upgrades its node until the spec tells it to finish.
+	const holdScript = "while [ ! -e /tmp/finish ]; do sleep 1; done"
+	tellToFinish := func(plan *upgradeapiv1.Plan, job batchv1.Job) error {
+		pods, err := e2e.ClientSet.CoreV1().Pods(plan.Namespace).List(ctx, metav1.ListOptions{LabelSelector: "job-name=" + job.Name})
+		if err != nil {
+			return err
+		}
+		if len(pods.Items) != 1 {
+			return fmt.Errorf("Job %s has %d pods", job.Name, len(pods.Items))
+		}
+		_, _, err = e2epod.ExecCommandInContainerWithFullOutput(&e2e.Framework, pods.Items[0].Name, "upgrade", "touch", "/tmp/finish")
+		return err
+	}
+	finish := func(plan *upgradeapiv1.Plan, job batchv1.Job) {
+		Eventually(tellToFinish).WithArguments(plan, job).WithTimeout(time.Minute).WithPolling(2*time.Second).
+			Should(Succeed(), "could not tell the pod of Job %s to finish", job.Name)
+	}
+	updatePlan := func(plan *upgradeapiv1.Plan, change func(*upgradeapiv1.Plan)) {
+		Eventually(func() error {
+			latest, err := e2e.GetPlan(plan.Name, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			change(latest)
+			_, err = e2e.UpdatePlan(latest)
+			return err
+		}).WithTimeout(10 * time.Second).Should(Succeed())
+	}
+	// finishes every pod as it appears until the Plan is Complete on the given version, and returns the Plan
+	finishUntilCompleteOn := func(plan *upgradeapiv1.Plan, version string, timeout time.Duration) *upgradeapiv1.Plan {
+		var latest *upgradeapiv1.Plan
+		Eventually(func() (bool, error) {
+			for _, job := range planJobs(plan) {
+				if !upgradejob.ConditionComplete.IsTrue(&job) && !upgradejob.ConditionFailed.IsTrue(&job) {
+					_ = tellToFinish(plan, job) // not started yet, or already told: try again on the next poll
+				}
+			}
+			var err error
+			latest, err = e2e.GetPlan(plan.Name, metav1.GetOptions{})
+			if err != nil {
+				return false, err
+			}
+			return complete.IsTrue(latest) && latest.Status.LatestVersion == version, nil
+		}).WithTimeout(timeout).WithPolling(3*time.Second).Should(BeTrue(), "Plan did not complete on version %s", version)
+		for _, node := range workers() {
+			expectUpgraded(latest, node.Name)
+		}
+		return latest
+	}
+
 	BeforeEach(func() {
 		Expect(workers()).To(HaveLen(workerCount), "these specs need a cluster with exactly %d worker nodes; run them with `make e2e-k3d`", workerCount)
 	})
@@ -225,15 +276,7 @@ var _ = Describe("Plan Window", Label("window"), func() {
 
 		reopen := now().Add(20 * time.Second)
 		By(fmt.Sprintf("moving the window so that it reopens at %s", stamp(reopen)))
-		Eventually(func() error {
-			latest, err := e2e.GetPlan(plan.Name, metav1.GetOptions{})
-			if err != nil {
-				return err
-			}
-			latest.Spec.Window = window(reopen, reopen.Add(15*time.Minute))
-			_, err = e2e.UpdatePlan(latest)
-			return err
-		}).WithTimeout(10 * time.Second).Should(Succeed())
+		updatePlan(plan, func(p *upgradeapiv1.Plan) { p.Spec.Window = window(reopen, reopen.Add(15*time.Minute)) })
 		Consistently(jobCount(plan)).WithTimeout(time.Until(reopen)).WithPolling(2*time.Second).
 			Should(Equal(1), "a Job was created before the window reopened at %s", stamp(reopen))
 
@@ -301,15 +344,7 @@ var _ = Describe("Plan Window", Label("window"), func() {
 		// The node that just finished needs the new version too, but it must wait like any other node.
 		changed := now()
 		By(fmt.Sprintf("changing the Plan's version at %s, while it waits, and checking for %s that no node is started", stamp(changed), settle))
-		Eventually(func() error {
-			latest, err := e2e.GetPlan(plan.Name, metav1.GetOptions{})
-			if err != nil {
-				return err
-			}
-			latest.Spec.Version = "3.18"
-			_, err = e2e.UpdatePlan(latest)
-			return err
-		}).WithTimeout(10 * time.Second).Should(Succeed())
+		updatePlan(plan, func(p *upgradeapiv1.Plan) { p.Spec.Version = "3.18" })
 		Eventually(e2e.GetPlan).WithArguments(plan.Name, metav1.GetOptions{}).WithTimeout(30*time.Second).
 			Should(WithTransform(func(p *upgradeapiv1.Plan) string { return p.Status.LatestHash }, Not(Equal(plan.Status.LatestHash))),
 				"the version change should give the Plan a new hash")
@@ -323,24 +358,11 @@ var _ = Describe("Plan Window", Label("window"), func() {
 		reopens := closes.Add(75 * time.Second)
 		By(fmt.Sprintf("creating a Plan with concurrency 2 at %s whose window closes at %s and reopens at %s", stamp(time.Now()), stamp(closes), stamp(reopens)))
 		// Each pod runs until the spec tells it to finish, so the spec decides which node is still in progress.
-		spec := newPlan("held-back-", "while [ ! -e /tmp/finish ]; do sleep 1; done")
+		spec := newPlan("held-back-", holdScript)
 		spec.Spec.Concurrency = 2
 		// a start time later than the end time: open now, closed from the end until the start, then open again
 		spec.Spec.Window = window(reopens, closes)
 		plan := createPlan(spec)
-		finish := func(job batchv1.Job) {
-			Eventually(func() error {
-				pods, err := e2e.ClientSet.CoreV1().Pods(plan.Namespace).List(ctx, metav1.ListOptions{LabelSelector: "job-name=" + job.Name})
-				if err != nil {
-					return err
-				}
-				if len(pods.Items) != 1 {
-					return fmt.Errorf("Job %s has %d pods", job.Name, len(pods.Items))
-				}
-				_, _, err = e2epod.ExecCommandInContainerWithFullOutput(&e2e.Framework, pods.Items[0].Name, "upgrade", "touch", "/tmp/finish")
-				return err
-			}).WithTimeout(time.Minute).WithPolling(2*time.Second).Should(Succeed(), "could not tell the pod of Job %s to finish", job.Name)
-		}
 
 		jobs := waitForJobs(plan, 2, time.Until(closes), "two Jobs should start inside the window")
 		first, second := jobs[0], jobs[1]
@@ -349,7 +371,7 @@ var _ = Describe("Plan Window", Label("window"), func() {
 		Eventually(func() bool { return time.Now().After(closes.Add(time.Second)) }).WithTimeout(time.Until(closes) + 5*time.Second).Should(BeTrue())
 
 		By(fmt.Sprintf("finishing node %s and checking that the third node is held back until %s", firstNode, stamp(reopens)))
-		finish(first)
+		finish(plan, first)
 		waitForJobComplete(plan, first.Name, time.Minute)
 		expectUpgraded(plan, firstNode)
 		Eventually(e2e.GetPlan).WithArguments(plan.Name, metav1.GetOptions{}).WithTimeout(15*time.Second).Should(SatisfyAll(
@@ -372,13 +394,126 @@ var _ = Describe("Plan Window", Label("window"), func() {
 		Expect(upgradejob.ConditionComplete.IsTrue(running)).To(BeFalse(), "the second node was meant to still be running")
 
 		By("finishing the remaining nodes")
-		finish(second)
-		finish(third)
+		finish(plan, second)
+		finish(plan, third)
 		Eventually(e2e.GetPlan).WithArguments(plan.Name, metav1.GetOptions{}).WithTimeout(3*time.Minute).WithPolling(5*time.Second).
 			Should(WithTransform(complete.IsTrue, BeTrue()), "Plan did not complete")
 		for _, node := range workers() {
 			expectUpgraded(plan, node.Name)
 		}
+	})
+
+	It("does not adopt a new version while a node is being upgraded", Label("version-guard", "guard-running"), func() {
+		By(fmt.Sprintf("creating a Plan at %s whose pods run until they are told to finish", stamp(time.Now())))
+		plan := createPlan(newPlan("version-guard-", holdScript))
+		first := waitForJobs(plan, 1, time.Minute, "no Job was created")[0]
+		node := first.Labels[upgradeapi.LabelNode]
+		var pod v1.Pod
+		Eventually(func() (v1.PodPhase, error) {
+			pods, err := e2e.ClientSet.CoreV1().Pods(plan.Namespace).List(ctx, metav1.ListOptions{LabelSelector: "job-name=" + first.Name})
+			if err != nil || len(pods.Items) != 1 {
+				return "", err
+			}
+			pod = pods.Items[0]
+			return pod.Status.Phase, nil
+		}).WithTimeout(time.Minute).WithPolling(2*time.Second).Should(Equal(v1.PodRunning), "the pod of Job %s did not start", first.Name)
+
+		By(fmt.Sprintf("changing the Plan's version at %s while Job %s is upgrading node %s", stamp(time.Now()), first.Name, node))
+		updatePlan(plan, func(p *upgradeapiv1.Plan) { p.Spec.Version = "3.18" })
+		// This is the assertion that fails on unmodified upstream. It adopts the version at once and queues a
+		// second Job for the node behind the running one, which it then deletes at that Job's next change.
+		Consistently(func() (string, error) {
+			jobs := planJobs(plan)
+			if len(jobs) != 1 || jobs[0].UID != first.UID || jobs[0].DeletionTimestamp != nil {
+				return "", fmt.Errorf("the Plan no longer has just the Job that is upgrading node %s: it has %d Jobs", node, len(jobs))
+			}
+			latest, err := e2e.GetPlan(plan.Name, metav1.GetOptions{})
+			if err != nil {
+				return "", err
+			}
+			return latest.Status.LatestVersion, nil
+		}).WithTimeout(settle).WithPolling(2*time.Second).
+			Should(Equal(plan.Status.LatestVersion), "REGRESSION: a new version was adopted while a Job was upgrading a node")
+
+		held, err := e2e.GetPlan(plan.Name, metav1.GetOptions{})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(held.Status.LatestHash).To(Equal(plan.Status.LatestHash))
+		Expect(planEvents(plan, "Held")()).To(HaveLen(1), "the Plan should say once that it is holding a new version")
+		Expect(resolved.GetMessage(held)).To(ContainSubstring("Holding a new version or Secret until Node " + node))
+		running, err := e2e.ClientSet.CoreV1().Pods(plan.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(running.UID).To(Equal(pod.UID))
+		Expect(running.Status.Phase).To(Equal(v1.PodRunning), "the pod should still be upgrading the node")
+
+		By("finishing the node: it ends on the version it was being upgraded to")
+		finish(plan, first)
+		waitForJobComplete(plan, first.Name, time.Minute)
+		expectUpgraded(plan, node)
+
+		By("the new version is then adopted and every node, that one included, is upgraded to it")
+		latest := finishUntilCompleteOn(plan, "3.18", 6*time.Minute)
+		Expect(latest.Status.LatestHash).ToNot(Equal(plan.Status.LatestHash))
+		Expect(resolved.GetMessage(latest)).ToNot(ContainSubstring("Holding"))
+	})
+
+	It("lets a held version through when the Job in its way is deleted", Label("version-guard"), func() {
+		By(fmt.Sprintf("creating a Plan at %s whose pods run until they are told to finish", stamp(time.Now())))
+		plan := createPlan(newPlan("version-guard-deleted-", holdScript))
+		first := waitForJobs(plan, 1, time.Minute, "no Job was created")[0]
+		updatePlan(plan, func(p *upgradeapiv1.Plan) { p.Spec.Version = "3.18" })
+		Eventually(planEvents(plan, "Held")).WithTimeout(30*time.Second).Should(HaveLen(1), "the new version should be held")
+
+		By(fmt.Sprintf("deleting Job %s at %s: nothing is in progress any more", first.Name, stamp(time.Now())))
+		background := metav1.DeletePropagationBackground
+		Expect(e2e.ClientSet.BatchV1().Jobs(plan.Namespace).Delete(ctx, first.Name, metav1.DeleteOptions{PropagationPolicy: &background})).To(Succeed())
+		// a deleted Job does not sync its Plan: this waits for the controller's one-minute re-check
+		Eventually(e2e.GetPlan).WithArguments(plan.Name, metav1.GetOptions{}).WithTimeout(2*time.Minute).WithPolling(2*time.Second).
+			Should(WithTransform(func(p *upgradeapiv1.Plan) string { return p.Status.LatestVersion }, Equal("3.18")),
+				"the new version should be adopted once the Job is gone")
+
+		finishUntilCompleteOn(plan, "3.18", 6*time.Minute)
+	})
+
+	It("adopts a new version when the node in progress has failed", Label("version-guard"), func() {
+		By(fmt.Sprintf("creating a Plan at %s whose first Job fails on its deadline", stamp(time.Now())))
+		spec := newPlan("version-guard-failed-", holdScript)
+		spec.Spec.JobActiveDeadlineSecs = ptr.To(int64(15))
+		plan := createPlan(spec)
+		first := waitForJobs(plan, 1, time.Minute, "no Job was created")[0]
+		node := first.Labels[upgradeapi.LabelNode]
+		Eventually(func() (bool, error) {
+			job, err := e2e.ClientSet.BatchV1().Jobs(plan.Namespace).Get(ctx, first.Name, metav1.GetOptions{})
+			if err != nil {
+				return false, err
+			}
+			return upgradejob.ConditionFailed.IsTrue(job), nil
+		}).WithTimeout(2*time.Minute).WithPolling(2*time.Second).Should(BeTrue(), "Job %s should fail on its deadline", first.Name)
+		Eventually(e2e.GetPlan).WithArguments(plan.Name, metav1.GetOptions{}).WithTimeout(30*time.Second).Should(SatisfyAll(
+			WithTransform(complete.GetReason, Equal("JobFailed")),
+			WithTransform(func(p *upgradeapiv1.Plan) []string { return p.Status.Applying }, Equal([]string{node})),
+		), "a failed Job stops the Plan with its node still applying")
+
+		By(fmt.Sprintf("changing the Plan's version at %s: a failed node must not hold it back", stamp(time.Now())))
+		updatePlan(plan, func(p *upgradeapiv1.Plan) {
+			p.Spec.Version = "3.18"
+			p.Spec.JobActiveDeadlineSecs = ptr.To(int64(600))
+		})
+		Eventually(e2e.GetPlan).WithArguments(plan.Name, metav1.GetOptions{}).WithTimeout(30*time.Second).
+			Should(WithTransform(func(p *upgradeapiv1.Plan) string { return p.Status.LatestVersion }, Equal("3.18")),
+				"the new version should be adopted although node %s is still applying", node)
+		// whether or not the failed Job is still there, the node gets another one for the new version
+		Eventually(func() []string {
+			var nodes []string
+			for _, job := range planJobs(plan) {
+				if job.UID != first.UID && !upgradejob.ConditionFailed.IsTrue(&job) {
+					nodes = append(nodes, job.Labels[upgradeapi.LabelNode])
+				}
+			}
+			return nodes
+		}).WithTimeout(time.Minute).WithPolling(2*time.Second).
+			Should(Equal([]string{node}), "the failed node, and only that node, should get a Job for the new version")
+
+		finishUntilCompleteOn(plan, "3.18", 6*time.Minute)
 	})
 
 	It("rolls through every node without waiting when no window is set", Label("no-window"), func() {

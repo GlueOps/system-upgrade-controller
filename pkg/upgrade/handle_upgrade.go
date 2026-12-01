@@ -58,6 +58,15 @@ func (ctl *Controller) handlePlans(ctx context.Context) error {
 			}
 			validated.SetError(obj, "PlanIsValid", nil)
 
+			// A new version would make the Job handler delete a Job that is in the middle of upgrading
+			// a node, and a changed Secret would queue a second Job behind it. So while a node is in
+			// progress nothing is resolved or digested: the Plan keeps the version and hash it has.
+			if held, err := ctl.holdLatest(obj, jobs.Cache(), nodes.Cache(), secretsCache); held || err != nil {
+				// deleting a Job does not sync its Plan, so look again: that is how a hold is let go by hand
+				plans.EnqueueAfter(obj.Namespace, obj.Name, time.Minute)
+				return obj.Status, err
+			}
+
 			// resolve version from spec or channel, and generate events for transitions
 			resolved.CreateUnknownIfNotExists(obj)
 			// raise error if neither version nor channel are set. this is handled separate from other validation.
