@@ -1,0 +1,10 @@
+{{- range $index, $object := .Values.extraObjects }}
+---
+{{- if kindIs "string" $object }}
+{{ tpl $object $ }}
+{{- else if kindIs "map" $object }}
+{{ toYaml $object }}
+{{- else }}
+{{- fail (printf "\n\nextraObjects[%d] must be a manifest (a map with apiVersion and kind) or a template string" $index) }}
+{{- end }}
+{{- end }}

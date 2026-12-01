@@ -35,9 +35,25 @@ fork-lint: ## golangci-lint and go fmt, in a container
 		BUILDX_OUTPUT=type=cacheonly \
 		BUILDX_EXTRA_ARGS="--progress=plain --build-arg GOLANGCI_LINT_VERSION=$(GOLANGCI_LINT_VERSION)"
 
+.PHONY: fork-chart-check
+fork-chart-check: ## lint the chart, compare its default render with upstream's manifests, test its values
+	@./scripts/chart check
+
 .PHONY: fork-check
-fork-check: ## lint, unit tests and the image build, concurrently
-	@$(MAKE) --no-print-directory -j3 --output-sync=target fork-lint fork-unit fork-image
+fork-check: ## lint, unit tests, the chart checks and the image build, concurrently
+	@$(MAKE) --no-print-directory -j4 --output-sync=target fork-lint fork-unit fork-chart-check fork-image
+
+.PHONY: fork-chart
+fork-chart: ## package the chart for release $(TAG) into dist/chart/
+	@./scripts/chart package "$(TAG)"
+
+.PHONY: fork-push-chart
+fork-push-chart: ## CI only: package the chart for release $(TAG) and push it to GHCR
+	@./scripts/chart push "$(TAG)"
+
+.PHONY: fork-pull-chart
+fork-pull-chart: ## pull the published chart for release $(TAG) anonymously and check its version
+	@./scripts/chart pull "$(TAG)"
 
 .PHONY: fork-push-image
 fork-push-image: ## CI only: build linux/amd64+arm64 and push $(FORK_IMAGE):$(TAG)

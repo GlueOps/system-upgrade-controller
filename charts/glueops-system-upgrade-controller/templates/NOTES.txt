@@ -1,0 +1,8 @@
+Controller image: {{ include "system-upgrade-controller.controllerImage" . }}
+kubectl image:    {{ include "system-upgrade-controller.kubectlImage" . }}
+
+Check the controller:
+  kubectl -n {{ .Release.Namespace }} rollout status deployment/system-upgrade-controller
+  kubectl -n {{ .Release.Namespace }} logs deployment/system-upgrade-controller
+
+Plans in this namespace must use serviceAccountName: {{ .Values.serviceAccount.name }}

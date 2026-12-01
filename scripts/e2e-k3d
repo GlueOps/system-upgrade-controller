@@ -14,6 +14,7 @@ cd "$(dirname "$0")/.."
 K3D_VERSION="v5.9.0"
 K3S_IMAGE="rancher/k3s:v1.35.5-k3s1"
 KUBECTL_IMAGE="rancher/kubectl:v1.30.3" # also the controller's default image for cordon and drain
+HELM_IMAGE="alpine/helm:3.22.1@sha256:8191701ad1f82ee3695c87211fcbfe6d7b1bb7df92ac1c8de9ccdb0995a6a2c1" # as in scripts/chart
 # images the cluster and the tests would otherwise pull from Docker Hub on every node
 CLUSTER_IMAGES="library/alpine:3.18 ${KUBECTL_IMAGE} rancher/mirrored-pause:3.6 rancher/mirrored-coredns-coredns:1.14.3"
 
@@ -110,7 +111,7 @@ prepare() {
 
     local image images="${K3S_IMAGE} ${CLUSTER_IMAGES}"
     [[ " ${SELECTED[*]} " == *" regression "* ]] && images="${images} ${UPSTREAM_IMAGE}"
-    for image in ${images}; do
+    for image in ${images} ${HELM_IMAGE}; do
         docker image inspect "${image}" >/dev/null 2>&1 || docker pull --quiet --platform "linux/${ARCH}" "${image}" >/dev/null \
             || die "could not pull ${image}"
     done
@@ -129,6 +130,29 @@ prepare() {
 kubectl() {
     docker run --rm -i --network "k3d-${CLUSTER}" --user "$(id -u):$(id -g)" -v "${PWD}/${DIR}/kubeconfig:/kubeconfig:ro" \
         "${KUBECTL_IMAGE}" --kubeconfig /kubeconfig "$@"
+}
+
+helm() {
+    docker run --rm --network "k3d-${CLUSTER}" --user "$(id -u):$(id -g)" -e HOME=/tmp -e KUBECONFIG=/kubeconfig \
+        -v "${PWD}/${DIR}/kubeconfig:/kubeconfig:ro" -v "${PWD}:/repo:ro" -w /repo "${HELM_IMAGE}" "$@"
+}
+
+controller-pod() {
+    kubectl -n system-upgrade get pods -l upgrade.cattle.io/controller=system-upgrade-controller -o 'jsonpath={.items[*].metadata.uid}'
+}
+
+# One worker installs the fork's chart instead of upstream's manifest: it must roll out with the CRD it
+# ships, and a settings change must replace the pod, because the controller reads its settings only at start.
+deploy-chart() {
+    local image=$1 before after
+    helm upgrade --install system-upgrade charts/glueops-system-upgrade-controller --namespace system-upgrade \
+        --create-namespace --wait --timeout 180s --set "image.override=${image}" || return 1
+    before=$(controller-pod)
+    helm upgrade system-upgrade charts/glueops-system-upgrade-controller --namespace system-upgrade --wait --timeout 180s \
+        --reuse-values --set config.SYSTEM_UPGRADE_CONTROLLER_DEBUG=true || return 1
+    after=$(controller-pod)
+    [ -n "${before}" ] && [ -n "${after}" ] && [ "${before}" != "${after}" ] ||
+        { echo "the controller pod was not replaced after a settings change (before: ${before}, after: ${after})"; return 1; }
 }
 
 result() {
@@ -177,11 +201,16 @@ run-specs() {
         done
     done
 
-    echo "deploying the upstream CRD and manifest with image ${image}"
-    kubectl apply -f - <"${OUT}/crd.yaml" &&
-        sed -E "s#image: rancher/system-upgrade-controller:.*#image: ${image}#" "${OUT}/manifest.yaml" | kubectl apply -f - &&
-        kubectl -n system-upgrade rollout status deployment/system-upgrade-controller --timeout=180s ||
-        { result ERROR "the upstream manifest did not roll out"; return 1; }
+    if [ "${name}" = no-window ]; then
+        echo "installing the chart with image ${image}"
+        deploy-chart "${image}" || { result ERROR "the chart did not install, or a settings change did not restart the controller"; return 1; }
+    else
+        echo "deploying the upstream CRD and manifest with image ${image}"
+        kubectl apply -f - <"${OUT}/crd.yaml" &&
+            sed -E "s#image: rancher/system-upgrade-controller:.*#image: ${image}#" "${OUT}/manifest.yaml" | kubectl apply -f - &&
+            kubectl -n system-upgrade rollout status deployment/system-upgrade-controller --timeout=180s ||
+            { result ERROR "the upstream manifest did not roll out"; return 1; }
+    fi
 
     echo "running specs labelled $(worker-filter "${name}")"
     local args=(run -v --no-color --timeout=30m --fail-on-empty --output-dir=/results --junit-report=junit.xml

@@ -10,13 +10,27 @@ node starts outside the window; a node already in `status.applying` finishes, in
 The patch was introduced in commit [`631cbd7785b2130115a39f8e77b7b0b886107f2c`](https://github.com/GlueOps/system-upgrade-controller/commit/631cbd7785b2130115a39f8e77b7b0b886107f2c).
 `git diff "$(sed -n 's/^UPSTREAM_TAG := //p' GNUmakefile)" main` shows everything the fork changes today.
 
-The only thing published is the image `ghcr.io/glueops/system-upgrade-controller`: release tags
-`<upstream tag>-glueops.<N>`, and a test tag `sha-<full commit>` for every commit pushed to a branch.
+Two things are published, both by release tag `<upstream tag>-glueops.<N>`:
+- the image `ghcr.io/glueops/system-upgrade-controller:<tag>`, plus a test tag `sha-<full commit>` for
+  every commit pushed to a branch;
+- the Helm chart `oci://ghcr.io/glueops/system-upgrade-controller/system-upgrade-controller`, version
+  `<tag without its v>`, which installs that image by default, plus a test version
+  `0.0.0-sha-<full commit>` for every commit pushed to a branch.
 
 ## Hard rules
 
-- Image only. No Helm chart (`charts/`, if upstream has one, stays as upstream), no GitHub Release,
-  no release assets, never a `latest` tag.
+- An image and one chart. No GitHub Release, no release assets, never a `latest` tag.
+- The fork's chart is `charts/glueops-system-upgrade-controller/` (chart name `system-upgrade-controller`),
+  built from upstream's `manifests/`. `charts/system-upgrade-controller/`, once upstream ships it, is
+  Rancher's own chart: it binds cluster-admin and hard-codes `cattle-system`. Never edit, install or
+  publish it, and never copy files from it; it stays identical to the upstream tag.
+- With default values the fork's chart renders exactly upstream's manifests (CI checks this). A GlueOps
+  preference goes in the consumer's values, not in the chart's defaults; GlueKube OS patching is in the
+  chart but off by default (`osPatch.enabled`).
+- Never change, reformat or re-save the scripts in `charts/glueops-system-upgrade-controller/files/os-patch/`
+  as a side effect. The Plans hash the Secret built from them, so one changed byte starts a patch round
+  on every node of every cluster that upgrades to the chart. A deliberate change updates `SHA256SUMS` in
+  the same commit and is called out in the PR.
 - No other behaviour change, and no CRD, API or manifest schema change.
 - No PRs or issues against rancher/system-upgrade-controller. Push only to GlueOps/system-upgrade-controller.
 - Docker and k3d only. Go, linters, kubectl and ginkgo run in containers; clusters are k3d clusters.
@@ -26,10 +40,12 @@ The only thing published is the image `ghcr.io/glueops/system-upgrade-controller
 - Keep the fork's footprint small so resyncs stay easy: prefer new files over edits to upstream files.
   The upstream files edited today are `pkg/upgrade/handle_upgrade.go`, `package/Dockerfile` (stages
   appended at the end), `README.md` (one section), `.github/renovate.json`, and the deleted workflows.
-- Tags are `<upstream tag>-glueops.<N>`, e.g. `v0.21.1-glueops.1`. The core version is the upstream tag
+- Tags are `<upstream tag>-glueops.<N>`, e.g. `v0.21.1-glueops.1`; the chart version drops the `v`
+  (`0.21.1-glueops.1`), because Helm only lists and ranges over plain SemVer. The core version is the upstream tag
   `main` is based on (`UPSTREAM_TAG` in `GNUmakefile`), never invented or bumped. N starts at 1 on each
   upstream tag and goes up by 1 per build. Git tag and image tag are identical and point at the same
-  commit on `main`. Never move, reuse or overwrite a tag.
+  commit on `main`. Never move, reuse or overwrite a tag or a chart version. A chart-only fix is a new N,
+  which rebuilds the image too.
 - No new Go module dependencies: `go.mod` and `go.sum` stay as upstream.
 - Do not weaken, skip or delete a test to make it pass.
 
@@ -45,14 +61,20 @@ The only thing published is the image `ghcr.io/glueops/system-upgrade-controller
 | `scripts/install-k3d` | installs the pinned k3d on CI runners |
 | `scripts/image-exists` | tells the image workflows whether a tag is already on GHCR |
 | `package/Dockerfile` | upstream's, with `unit-test`, `golangci-lint` and `validate` stages appended |
-| `.github/workflows/test.yml`, `image.yml`, `dev-image.yml` | the only workflows; upstream's are deleted |
+| `charts/glueops-system-upgrade-controller/` | the fork's chart. `crds/` holds the generated CRD plus one Argo CD annotation, written by `scripts/chart crd` |
+| `charts/glueops-system-upgrade-controller/files/os-patch/` | GlueKube OS patching: the scripts for the `os-patch-scripts` Secret (checksums in `SHA256SUMS`) and the alerts |
+| `charts/glueops-system-upgrade-controller/examples/os-patch-values.yaml` | the values GlueOps deploys with; `os-patch-rendered.yaml` beside it records what they render, and CI fails if that changes (`scripts/chart rendered` rewrites it) |
+| `scripts/chart` | checks, packages, pushes and pulls the chart. Holds the helm pin |
+| `.github/workflows/test.yml`, `image.yml`, `dev-image.yml`, `cleanup.yml` | the only workflows; upstream's are deleted |
 
 ## Build and test
 
 | Command | What it does |
 |---|---|
 | `make fork-image` | build `ghcr.io/glueops/system-upgrade-controller:dev` for this machine |
-| `make fork-check` | golangci-lint, `go fmt`, unit tests and the image build, concurrently, in containers |
+| `make fork-check` | golangci-lint, `go fmt`, unit tests, the chart checks and the image build, concurrently, in containers |
+| `make fork-chart-check` | the chart only: `helm lint`, its default render against `kustomize build .`, its CRD against the generated one, and tests of its values |
+| `make fork-chart TAG=<tag>` | package the chart for a release into `dist/chart/` |
 | `make e2e-k3d` | build once, then every e2e worker in parallel, each on its own k3d cluster (1 server, 3 agents) |
 | `make e2e-k3d PARALLEL=1` | the same, one cluster at a time |
 | `make e2e-k3d CASE=per-node-gate` | one worker; add `FOCUS='<regex>'` to narrow it to matching specs |
@@ -67,7 +89,8 @@ exact host change if they are too low. Output is in `dist/e2e/<run-id>/<worker>/
 `controller-<namespace>.log` for a failed spec, whose namespace is kept until the cluster is deleted.
 
 Each worker deploys upstream's CRD and manifest with only the image overridden and waits for it to roll
-out. The specs themselves run against the controller that upstream's e2e framework deploys per test
+out; the `no-window` worker installs the fork's chart instead (with its CRD) and checks that a settings
+change replaces the controller pod. The specs themselves run against the controller that upstream's e2e framework deploys per test
 namespace, because the manifest's controller only watches its own namespace.
 
 What each worker proves (the windows are real clock time, in UTC, built from the time the spec starts):
@@ -109,11 +132,29 @@ image, 12 runs of the `upstream` worker each, so neither comes from the patch.
 `test.yml` runs `make fork-check` and one e2e job per worker on pull requests and on pushes to `main`.
 `image.yml` runs on `v*-glueops.*` tags: it checks that the tag is `<UPSTREAM_TAG>-glueops.<N>`, sits on
 `main`, and has the upstream tag as an ancestor; runs `test.yml`; then builds linux/amd64 and
-linux/arm64 and pushes the image with `GITHUB_TOKEN`. It refuses to push a tag that already exists.
+linux/arm64 and pushes the image with `GITHUB_TOKEN`; then it packages and pushes the chart, and pulls it
+back anonymously. It refuses to push an image tag or a chart version that already exists. If a job after
+the image fails, use "Re-run failed jobs" (`gh run rerun <id> --failed`): re-running every job stops at
+the image, which already exists. A new GHCR package can start private: if the anonymous chart pull
+fails, make the package public in its settings on GitHub and re-run that job.
 
 `dev-image.yml` pushes `ghcr.io/glueops/system-upgrade-controller:sha-<full commit>` for every commit
-pushed to a branch of this repository, without waiting for the tests, so a branch can be tried on a
-cluster. These images are not releases and are never cleaned up automatically.
+pushed to a branch of this repository, and the chart at version `0.0.0-sha-<full commit>` that installs
+it, without waiting for the tests, so a branch can be tried on a cluster. They are not releases.
+
+`cleanup.yml` deletes those test builds every day once they are 5 days old, counted from the push:
+image tags `sha-*` and chart versions `0.0.0-sha-*`, and nothing else (`*-glueops.*` is excluded
+outright).
+- Anything pinned to a test build stops working after 5 days: a node without the image cached fails to
+  pull it, and the chart can no longer be fetched. To get one back, push the commit to a branch again
+  and `dev-image.yml` rebuilds it; to keep a build, cut a release.
+- On a pull request that changes the workflow it deletes nothing and ignores the age limit, so its log
+  lists every tag the patterns match. `gh workflow run cleanup.yml --repo GlueOps/system-upgrade-controller
+  -f dry-run=true` also deletes nothing, but keeps the 5 day limit.
+- Deleting needs each package to give this repository the Admin role in its settings ("Manage Actions
+  access"); without it the run fails and deletes nothing.
+- GitHub disables a schedule after 60 days without repository activity. If test builds pile up, run
+  `gh workflow enable cleanup.yml --repo GlueOps/system-upgrade-controller`.
 
 To cut a release (N + 1 on the current upstream tag) once the change is merged to `main`:
 
@@ -129,6 +170,7 @@ T="$U-glueops.<next unused N>"
 git tag "$T" && git push origin "$T"                # one tag, never --tags
 gh run watch --repo "$R" "$(gh run list --repo "$R" --workflow image.yml --limit 1 --json databaseId -q '.[0].databaseId')"
 docker logout ghcr.io && docker pull "ghcr.io/glueops/system-upgrade-controller:$T"
+make fork-pull-chart TAG="$T"                       # the chart, anonymously
 ```
 
 ## Resync with a new upstream release
@@ -154,13 +196,19 @@ git merge --no-ff "$NEW"
 - d. Conflicts: resolve the patch by intent (per-node start gate), not by forcing the old diff. If
   upstream changed or fixed the window logic in `handle_upgrade.go`, stop and ask the owner whether the
   patch is still needed. A deleted workflow that upstream edited resolves with `git rm`. Take upstream's
-  side for everything the fork does not own (see the repo map), including `go.mod` and `go.sum`.
+  side for everything the fork does not own (see the repo map), including `go.mod`, `go.sum` and
+  `charts/system-upgrade-controller/`. Nothing upstream should touch `charts/glueops-system-upgrade-controller/`.
 - e. Re-review `.github/workflows`: delete any workflow the merge brought back or added; only
-  `test.yml`, `image.yml` and `dev-image.yml` may exist (CI checks this). Workflows on the fork's
+  `test.yml`, `image.yml`, `dev-image.yml` and `cleanup.yml` may exist (CI checks this). Workflows on the fork's
   `master` branch are disabled in the repository's Actions settings; if upstream added one, disable it
   there too (`gh workflow disable <file> --repo GlueOps/system-upgrade-controller`). Never push upstream's tags or `master` to the fork.
 - f. Set `UPSTREAM_TAG := $NEW` in `GNUmakefile`. Check `git merge-base --is-ancestor "$NEW" HEAD`
-  succeeds and `git diff "$NEW" -- go.mod go.sum` is empty. Run `make fork-check` and `make e2e-k3d`.
+  succeeds and `git diff "$NEW" -- go.mod go.sum charts/system-upgrade-controller` is empty. Run
+  `make fork-check` and `make e2e-k3d`. If the chart check reports a difference from upstream's
+  manifests, upstream changed `manifests/`: port each `-` line into the fork's chart. If it reports
+  that the CRD differs, run `scripts/chart crd`. Also compare
+  upstream's settings (`manifests/system-upgrade-controller.yaml`) with `config` in the chart's
+  `values.yaml`.
 - g. Open the PR with `git push origin "resync/$NEW"` and
   `gh pr create --repo GlueOps/system-upgrade-controller --base main --head "resync/$NEW" --title "chore: resync with upstream $NEW" --body "..."`.
   Always pass `--repo`: in a clone with an `upstream` remote, plain `gh` targets rancher's repo. Merge it with
@@ -175,12 +223,13 @@ Resync report checklist:
 - [ ] Merged the release tag (not master) into main by PR, with a merge commit
 - [ ] Patch conflicts: none / re-applied by intent (describe)
 - [ ] Upstream window logic unchanged (regression worker still passes)
-- [ ] go.mod and go.sum identical to the upstream tag
-- [ ] .github/workflows holds only test.yml, image.yml and dev-image.yml; new upstream workflows disabled on master
+- [ ] go.mod, go.sum and charts/system-upgrade-controller (if present) identical to the upstream tag
+- [ ] Chart check passes (default render equals upstream's manifests)
+- [ ] .github/workflows holds only test.yml, image.yml, dev-image.yml and cleanup.yml; new upstream workflows disabled on master
 - [ ] UPSTREAM_TAG updated in GNUmakefile
 - [ ] make fork-check and make e2e-k3d pass (paste the summary table; note any known-flake re-run)
 - [ ] Tag <tag>-glueops.1 pushed from main; image workflow green; digest: ...
-- [ ] Anonymous pull works
+- [ ] Anonymous pull works for the image and for the chart
 ```
 
 ## Decisions
@@ -197,5 +246,23 @@ Resync report checklist:
 - Every pushed branch commit gets an untested `sha-<commit>` image; only `-glueops.<N>` tags are releases.
 - `GNUmakefile` wraps upstream's `Makefile`, and upstream's sonobuoy `make e2e` is not used.
 - Renovate is off (`.github/renovate.json`): dependency updates come from upstream releases.
+- The chart is built from upstream's `manifests/`, not from Rancher's chart, and lives in its own
+  directory: sharing `charts/system-upgrade-controller/` conflicts at every resync and lets Rancher's
+  templates merge silently into ours (tested).
+- The chart ships the Plan CRD in `crds/`, not as a template: the controller rewrites the CRD at every
+  start, dropping Helm's keep annotation, so a templated CRD is deleted, with every Plan, by a
+  `helm upgrade` that no longer renders it. For the same reason its annotations are not values; the one
+  Argo CD needs (`Prune=false,Delete=false`) is built in.
+- In `extraObjects`, maps are rendered as written and only strings are templates, so content such as
+  Prometheus' `{{ $labels.x }}` needs no escaping.
+- GlueKube OS patching (scripts Secret, its two roles, alerts) is in the chart behind `osPatch.*`, tied
+  to namespace `glueops-core-system-upgrade-controller`. The scripts were taken unchanged from
+  GlueOps/old-system-upgrade-controller at `a6a938f`, which is what was deployed, so moving a cluster to
+  the chart starts no round. `window.sh` is redundant with the patched controller but stays until it is
+  removed on purpose. The runbook the alerts point to and the example Plans are still in that repo.
+- Test builds (`sha-*` images, `0.0.0-sha-*` charts) are deleted after 5 days by `cleanup.yml`, using
+  dataaxiom/ghcr-cleanup-action pinned by commit. Do not widen its tag patterns: releases must never match.
+- Every pushed branch commit also gets an untested chart, version `0.0.0-sha-<full commit>`, which
+  installs that commit's image. The `0.0.0-` prefix keeps it below every release.
 - A tag ruleset on `v*-glueops.*` (restrict creation, block update and deletion) is recommended but not
   applied. Production should pin the image by digest.

@@ -1,0 +1,23 @@
+{{- $config := .Values.config | default dict }}
+{{- if hasKey $config "SYSTEM_UPGRADE_JOB_KUBECTL_IMAGE" }}
+{{- fail "\n\nconfig.SYSTEM_UPGRADE_JOB_KUBECTL_IMAGE is set by kubectl.image: remove it from config" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: default-controller-env
+  namespace: {{ .Release.Namespace }}
+data:
+  SYSTEM_UPGRADE_JOB_KUBECTL_IMAGE: {{ include "system-upgrade-controller.kubectlImage" . | quote }}
+  {{- range $key, $value := $config }}
+  {{- if not (hasPrefix "SYSTEM_UPGRADE_" $key) }}
+  {{- fail (printf "\n\nconfig.%s is not a controller setting: every key must be a SYSTEM_UPGRADE_* environment variable name" $key) }}
+  {{- end }}
+  {{- if not (kindIs "invalid" $value) }}
+  {{- /* a number from a values file is a float: 2592000 would otherwise print as 2.592e+06 */}}
+  {{- if and (kindIs "float64" $value) (ne (float64 (int64 $value)) $value) }}
+  {{- fail (printf "\n\nconfig.%s must be a whole number or a string, got %v" $key $value) }}
+  {{- end }}
+  {{ $key }}: {{ ternary ($value | int64 | toString) ($value | toString) (kindIs "float64" $value) | quote }}
+  {{- end }}
+  {{- end }}

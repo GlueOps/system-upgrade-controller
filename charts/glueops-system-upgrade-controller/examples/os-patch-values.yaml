@@ -1,0 +1,33 @@
+# The values GlueOps deploys the controller with for GlueKube OS patching, for a release in namespace
+# glueops-core-system-upgrade-controller. Set kubectl.image.tag per cluster.
+serviceAccount:
+  name: glueops-core-system-upgrade-controller   # the Plans' serviceAccountName
+
+kubectl:
+  image:
+    tag: v1.35.6           # runs the drain: keep within one minor version of the cluster
+
+# With no requests the controller is BestEffort: first to be evicted under memory pressure.
+resources:
+  requests: {cpu: 10m, memory: 64Mi}
+  limits: {memory: 256Mi}
+
+config:
+  SYSTEM_UPGRADE_JOB_IMAGE_PULL_POLICY: IfNotPresent
+  # no cap: the workers Plan needs days
+  SYSTEM_UPGRADE_JOB_ACTIVE_DEADLINE_SECONDS_MAX: "0"
+  # the pod lost to the reboot plus 2 retries; upstream's 99 retries a failing step until the deadline
+  SYSTEM_UPGRADE_JOB_BACKOFF_LIMIT: "3"
+  # keep a failed Job and its logs for 7 days, so it can be seen and alerted on
+  SYSTEM_UPGRADE_JOB_TTL_SECONDS_AFTER_FINISH: "604800"
+
+# Deleting the Namespace takes the Plans and any running Job with it.
+namespace:
+  create: true
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+
+osPatch:
+  enabled: true
+  prometheusRule:
+    enabled: true          # set to false on a cluster without prometheus-operator: the install fails there

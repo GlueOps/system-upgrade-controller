@@ -1,0 +1,308 @@
+#!/bin/bash
+# The fork's Helm chart (charts/glueops-system-upgrade-controller). See AGENTS.md.
+#
+#   scripts/chart check            lint, compare the default render with upstream's manifests, test the values
+#   scripts/chart crd              rewrite the chart's CRD from pkg/crds/yaml/generated (after a resync)
+#   scripts/chart rendered         rewrite examples/os-patch-rendered.yaml (after an intended change to it)
+#   scripts/chart version <tag>    the chart version for an image tag (a release tag or sha-<commit>)
+#   scripts/chart package <tag>    package the chart for image <tag> into dist/chart/
+#   scripts/chart push <tag>       push that package to GHCR (CI only; needs GITHUB_TOKEN and GITHUB_ACTOR)
+#   scripts/chart pull <tag>       pull the published chart anonymously and check its version
+
+set -e -o pipefail
+shopt -s inherit_errexit # a failure inside $(...) stops the script too
+
+cd "$(dirname "$0")/.."
+
+HELM_IMAGE="alpine/helm:3.22.1@sha256:8191701ad1f82ee3695c87211fcbfe6d7b1bb7df92ac1c8de9ccdb0995a6a2c1"
+KUBECTL_IMAGE="rancher/kubectl:v1.30.3" # for kustomize
+CHART=charts/glueops-system-upgrade-controller
+# the chart is published as ${REGISTRY}/system-upgrade-controller, next to the image, as GlueOps' other charts are
+REGISTRY="${FORK_IMAGE:-ghcr.io/glueops/system-upgrade-controller}"
+OUT=dist/chart
+
+helm() {
+    docker run --rm -i --user "$(id -u):$(id -g)" -e HOME=/tmp -v "${PWD}:/repo" -w /repo "${HELM_IMAGE}" "$@"
+}
+
+# The generated CRD with one annotation added. The controller rewrites the CRD at every start, dropping
+# all annotations, so nothing a user sets on it would last; this one makes Argo CD keep the CRD (and so
+# every Plan) when an Application is pruned or deleted, and Argo CD puts it back at each sync.
+crd() {
+    sed '0,/^  annotations:$/s//  annotations:\n    argocd.argoproj.io\/sync-options: Prune=false,Delete=false/' \
+        pkg/crds/yaml/generated/upgrade.cattle.io_plans.yaml
+}
+
+kustomize() {
+    docker run --rm --user "$(id -u):$(id -g)" -v "${PWD}:/repo:ro" -w /repo "${KUBECTL_IMAGE}" kustomize "$@"
+}
+
+template() {
+    helm template system-upgrade "${CHART}" --namespace "${NAMESPACE:-system-upgrade}" "$@"
+}
+
+die() {
+    echo "chart: $*" >&2
+    exit 1
+}
+
+# kustomize prints objects in a fixed order with sorted keys, so two renders can be compared with diff.
+# $1: a file of manifests; $2, optional: a JSON patch for the Deployment
+normalise() {
+    local dir
+    dir=$(mktemp -d "${OUT}/check/normalise.XXXXXX")
+    cp "$1" "${dir}/all.yaml"
+    {
+        echo "resources: [all.yaml]"
+        echo "sortOptions: {order: legacy}"
+        if [ -n "$2" ]; then
+            echo "patches:"
+            echo "  - target: {kind: Deployment, name: system-upgrade-controller}"
+            echo "    patch: '$2'"
+        fi
+    } >"${dir}/kustomization.yaml"
+    kustomize "${dir}"
+}
+
+# The default render must be upstream's manifests: same objects, same fields.
+check-drift() {
+    kustomize . >"${OUT}/check/upstream.yaml"
+    local image
+    image=$(sed -n 's/^ *image: //p' "${OUT}/check/upstream.yaml")
+    template --set "image.override=${image}" --set namespace.create=true >"${OUT}/check/chart.yaml"
+    normalise "${OUT}/check/upstream.yaml" >"${OUT}/check/upstream.normalised.yaml"
+    # the only addition to upstream's objects: the annotation that restarts the pod when the settings change.
+    # The "test" makes the patch fail if the pod has any other annotation.
+    local checksum
+    checksum=$(sed -n 's/^ *checksum\/config: //p' "${OUT}/check/chart.yaml")
+    normalise "${OUT}/check/chart.yaml" "[{\"op\": \"test\", \"path\": \"/spec/template/metadata/annotations\", \"value\": {\"checksum/config\": \"${checksum}\"}}, {\"op\": \"remove\", \"path\": \"/spec/template/metadata/annotations\"}]" \
+        >"${OUT}/check/chart.normalised.yaml" ||
+        die "the controller pod has annotations besides checksum/config by default; upstream's has none"
+    diff -u "${OUT}/check/upstream.normalised.yaml" "${OUT}/check/chart.normalised.yaml" ||
+        die "the chart's default render differs from upstream's manifests (kustomize build .).
+Lines starting with '-' are upstream's, '+' the chart's. Either upstream changed manifests/ (port the change
+into ${CHART}/templates or values.yaml), or the chart was changed in a way that alters its defaults."
+
+    grep -q 'argocd.argoproj.io/sync-options: Prune=false,Delete=false' <(crd) || die "could not add the annotation to the CRD"
+    diff -u <(crd) "${CHART}/crds/plans.upgrade.cattle.io.yaml" ||
+        die "the chart's CRD differs from pkg/crds/yaml/generated: run scripts/chart crd"
+
+    # Rancher's chart (charts/system-upgrade-controller, once upstream ships it) binds cluster-admin and
+    # hard-codes cattle-system; nothing of it may end up in this chart
+    ! grep -nE 'cluster-admin|cattle-system' "${OUT}/check/chart.yaml" ||
+        die "the chart renders cluster-admin or cattle-system: files from Rancher's chart have been mixed in"
+    echo "ok: default render matches upstream's manifests and CRD"
+}
+
+# $1: description, $2: expected text in the render, rest: helm template arguments
+expect() {
+    local what=$1 want=$2
+    shift 2
+    template "$@" >"${OUT}/check/case.yaml" 2>"${OUT}/check/case.err" ||
+        { cat "${OUT}/check/case.err" >&2; die "${what}: render failed"; }
+    grep -qF -- "${want}" "${OUT}/check/case.yaml" || die "${what}: expected to render: ${want}"
+    echo "ok: ${what}"
+}
+
+# $1: description, $2: expected text in the error, rest: helm template arguments
+expect-failure() {
+    local what=$1 want=$2
+    shift 2
+    if template "$@" >/dev/null 2>"${OUT}/check/case.err"; then
+        die "${what}: expected the render to fail"
+    fi
+    grep -qF -- "${want}" "${OUT}/check/case.err" ||
+        { cat "${OUT}/check/case.err" >&2; die "${what}: expected the error: ${want}"; }
+    echo "ok: ${what}"
+}
+
+check-values() {
+    local repo=ghcr.io/glueops/system-upgrade-controller
+    local digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+    expect "image defaults to the chart's appVersion" "image: \"${repo}:dev\""
+    expect "image.tag" "image: \"${repo}:v1\"" --set image.tag=v1
+    expect "image.registry and image.repository" 'image: "registry.example.com/team/suc:v1"' \
+        --set image.registry=registry.example.com --set image.repository=team/suc --set image.tag=v1
+    expect "an empty image.registry" 'image: "team/suc:v1"' \
+        --set image.registry= --set image.repository=team/suc --set image.tag=v1
+    expect "image.digest alone pins without a tag" "image: \"${repo}@${digest}\"" --set "image.digest=${digest}"
+    expect "image.digest with image.tag" "image: \"${repo}:v1@${digest}\"" --set image.tag=v1 --set "image.digest=${digest}"
+    expect "image.override wins over everything" 'image: "example.com/x/y:z"' \
+        --set image.override=example.com/x/y:z --set image.tag=v1 --set "image.digest=${digest}" --set image.repository=other
+    expect-failure "a malformed image.digest" "image.digest must look like sha256:" --set image.digest=abc123
+    expect-failure "a reference in image.tag" "image.tag must be a tag only" --set image.tag=example.com/x:v1
+    expect-failure "an empty image.repository" "image.repository is empty" --set image.repository=
+    expect-failure "an image.override with a space" "image.override must be one image reference" --set 'image.override=a/b:1 c'
+    echo 'image: {tag: 1.30}' >"${OUT}/check/numeric-tag.yaml"
+    expect-failure "an unquoted numeric image.tag" "image.tag must be a string" --values "${OUT}/check/numeric-tag.yaml"
+    expect "no Namespace by default" "kind: Deployment"
+    ! grep -q '^kind: Namespace' "${OUT}/check/case.yaml" || die "the Namespace should only be rendered with namespace.create"
+
+    expect "kubectl image default" 'SYSTEM_UPGRADE_JOB_KUBECTL_IMAGE: "rancher/kubectl:v1.30.3"'
+    expect "kubectl.image fields" "SYSTEM_UPGRADE_JOB_KUBECTL_IMAGE: \"example.com/rancher/kubectl:v1.35.6@${digest}\"" \
+        --set kubectl.image.registry=example.com --set kubectl.image.tag=v1.35.6 --set "kubectl.image.digest=${digest}"
+    expect "kubectl.image.override" 'SYSTEM_UPGRADE_JOB_KUBECTL_IMAGE: "example.com/k:1"' --set kubectl.image.override=example.com/k:1
+    expect-failure "kubectl image without tag or digest" "kubectl.image needs a tag, a digest or an override" --set kubectl.image.tag=
+    expect-failure "an empty kubectl.image.repository" "kubectl.image.repository is empty" --set kubectl.image.repository=
+    expect "a trailing slash on image.registry" 'image: "registry.example.com/team/suc:v1"' \
+        --set image.registry=registry.example.com/ --set image.repository=team/suc --set image.tag=v1
+    expect-failure "the kubectl image in config" "is set by kubectl.image" --set config.SYSTEM_UPGRADE_JOB_KUBECTL_IMAGE=x
+
+    cat >"${OUT}/check/values.yaml" <<'EOF'
+serviceAccount: {name: custom-sa}
+resources: {requests: {cpu: 10m, memory: 64Mi}}
+podAnnotations: {example.com/rev: "2"}
+config:
+  SYSTEM_UPGRADE_JOB_TTL_SECONDS_AFTER_FINISH: 2592000
+  SYSTEM_UPGRADE_CONTROLLER_DEBUG: true
+  SYSTEM_UPGRADE_JOB_ACTIVE_DEADLINE_SECONDS_MAX: 0
+  SYSTEM_UPGRADE_PLAN_POLLING_INTERVAL: null
+namespace: {create: true, annotations: {example.com/ns: "yes"}}
+extraObjects:
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata: {name: literal}
+    data: {text: 'kept as written: {{ $labels.job_name }}'}
+  - |
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: templated
+      namespace: {{ .Release.Namespace }}
+EOF
+    local values=(--values "${OUT}/check/values.yaml")
+    expect "serviceAccount.name on the ServiceAccount, the Deployment and the bindings" "serviceAccountName: custom-sa" "${values[@]}"
+    [ "$(grep -c 'name: custom-sa$' "${OUT}/check/case.yaml")" = 4 ] || die "serviceAccount.name should appear on the ServiceAccount and three binding subjects"
+    expect "resources" "memory: 64Mi" "${values[@]}"
+    expect "podAnnotations" 'example.com/rev: "2"' "${values[@]}"
+    expect "a large number in config stays a plain integer" 'SYSTEM_UPGRADE_JOB_TTL_SECONDS_AFTER_FINISH: "2592000"' "${values[@]}"
+    expect "a boolean in config" 'SYSTEM_UPGRADE_CONTROLLER_DEBUG: "true"' "${values[@]}"
+    expect "a new key in config" 'SYSTEM_UPGRADE_JOB_ACTIVE_DEADLINE_SECONDS_MAX: "0"' "${values[@]}"
+    ! grep -q SYSTEM_UPGRADE_PLAN_POLLING_INTERVAL "${OUT}/check/case.yaml" || die "a null config value should leave the key out"
+    expect "the CRD is not templated" "kind: Deployment"
+    ! grep -q CustomResourceDefinition "${OUT}/check/case.yaml" || die "the CRD belongs in crds/, where Helm never deletes it"
+    expect "helm installs the CRD from crds/" "kind: CustomResourceDefinition" --include-crds
+    expect "namespace.annotations" 'example.com/ns: "yes"' "${values[@]}"
+    expect "namespace.labels default" "pod-security.kubernetes.io/enforce: privileged" "${values[@]}"
+    expect "namespace.labels" "example.com/team: platform" --set namespace.create=true --set 'namespace.labels.example\.com/team=platform'
+    expect "a map in extraObjects is rendered as written" '{{ $labels.job_name }}' "${values[@]}"
+    expect "a string in extraObjects is rendered as a template" "namespace: system-upgrade" "${values[@]}"
+    expect-failure "a key in config that is not a setting" "is not a controller setting" --set config.BACKOFF_LIMIT=3
+    echo 'config: {SYSTEM_UPGRADE_CONTROLLER_THREADS: 1.5}' >"${OUT}/check/fraction.yaml"
+    expect-failure "a fraction in config" "must be a whole number or a string" --values "${OUT}/check/fraction.yaml"
+    expect-failure "an extraObjects item that is neither a map nor a string" "extraObjects[0] must be a manifest" --set 'extraObjects[0]=1'
+
+    # the pod restarts when the settings change
+    local before after
+    before=$(template | grep checksum/config)
+    after=$(template --set config.SYSTEM_UPGRADE_CONTROLLER_DEBUG=true | grep checksum/config)
+    [ "${before}" != "${after}" ] || die "the pod's checksum annotation should change with config"
+    echo "ok: a config change changes the pod's checksum annotation"
+}
+
+# What GlueOps' values deploy, without the CRD and with the scripts' contents left out (they are
+# checked byte for byte against the files instead).
+os-patch-rendered() {
+    NAMESPACE=glueops-core-system-upgrade-controller template --values "${CHART}/examples/os-patch-values.yaml" |
+        sed 's/^\(  [^ :]*\.sh\): .*/\1: <files\/os-patch>/'
+}
+
+# GlueKube OS patching: off by default, and with GlueOps' values it deploys the scripts unchanged.
+check-os-patch() {
+    local dir="${CHART}/files/os-patch" changed="starts a patch round on every cluster that upgrades to this chart.
+If it is intended, update SHA256SUMS in the same commit and say so in the PR."
+    (cd "${dir}" && sha256sum --quiet -c SHA256SUMS) || die "a script in ${dir} changed. That ${changed}"
+    diff <(cd "${dir}" && ls -- *.sh) <(awk '{print $2}' "${dir}/SHA256SUMS") ||
+        die "the scripts in ${dir} are not the ones listed in SHA256SUMS. Adding or removing one ${changed}"
+
+    local NAMESPACE=glueops-core-system-upgrade-controller values=(--values "${CHART}/examples/os-patch-values.yaml") script
+    helm lint --strict "${CHART}" --namespace "${NAMESPACE}" "${values[@]}" >/dev/null
+    expect "the Secret is kept by Argo CD" "argocd.argoproj.io/sync-options: Prune=false,Delete=false" "${values[@]}" --show-only templates/os-patch.yaml
+    # the Secret holds exactly the scripts, each byte for byte
+    diff <(cd "${dir}" && ls -- *.sh) <(sed -n '/^data:$/,/^---$/s/^  \([^ :]*\): .*/\1/p' "${OUT}/check/case.yaml") ||
+        die "the keys of the os-patch-scripts Secret are not exactly the scripts in ${dir}"
+    for script in "${dir}"/*.sh; do
+        grep -qxF "  $(basename "${script}"): $(base64 -w0 "${script}")" "${OUT}/check/case.yaml" ||
+            die "$(basename "${script}") does not reach the Secret byte for byte"
+    done
+    echo "ok: the Secret holds exactly the scripts, byte for byte"
+    expect "the roles the scripts need" "name: os-patch-etcd-check" "${values[@]}"
+    expect "the roles are bound to the ServiceAccount from values" "name: another-sa" "${values[@]}" \
+        --set serviceAccount.name=another-sa --show-only templates/os-patch.yaml
+    [ "$(grep -c 'name: another-sa$' "${OUT}/check/case.yaml")" = 2 ] || die "both os-patch RoleBindings should name the ServiceAccount from values"
+    expect "the alerts keep Prometheus' own templating" '{{ $labels.job_name }}' "${values[@]}"
+    expect "the alerts can be left out" "name: os-patch-lock" "${values[@]}" --set osPatch.prometheusRule.enabled=false
+    ! grep -q PrometheusRule "${OUT}/check/case.yaml" || die "osPatch.prometheusRule.enabled=false should render no PrometheusRule"
+    NAMESPACE=elsewhere expect-failure "osPatch in another namespace" "osPatch needs the release to be in namespace" --set osPatch.enabled=true
+    NAMESPACE=elsewhere expect-failure "the alerts in another namespace" "osPatch needs the release to be in namespace" --set osPatch.prometheusRule.enabled=true
+
+    diff -u "${CHART}/examples/os-patch-rendered.yaml" <(os-patch-rendered) ||
+        die "what examples/os-patch-values.yaml deploys has changed ('-' before, '+' now). This is GlueOps' production
+deployment: if the change is intended, run scripts/chart rendered and commit the result."
+    echo "ok: GlueOps' values render what examples/os-patch-rendered.yaml records"
+}
+
+# $1: an image tag. A release tag vX.Y.Z-glueops.N gives the chart version without the "v", because Helm
+# can only list, range over and lint versions that are plain SemVer. A branch commit's tag sha-<commit>
+# gives 0.0.0-sha-<commit>, which sorts below every release.
+chart-version() {
+    if [[ "$1" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-glueops\.[1-9][0-9]*$ ]]; then
+        echo "${1#v}"
+    elif [[ "$1" =~ ^sha-[0-9a-f]{40}$ ]]; then
+        echo "0.0.0-$1"
+    else
+        die "\"$1\" is neither a release tag like v0.21.1-glueops.1 nor sha-<full commit>"
+    fi
+}
+
+package() {
+    local tag=$1 version
+    version=$(chart-version "${tag}")
+    mkdir -p "${OUT}"
+    helm package "${CHART}" --version "${version}" --app-version "${tag}" --destination "${OUT}" >/dev/null
+    echo "${OUT}/system-upgrade-controller-${version}.tgz"
+}
+
+case "${1:-}" in
+    check)
+        rm -rf "${OUT}/check"
+        mkdir -p "${OUT}/check"
+        helm lint --strict "${CHART}"
+        check-drift
+        check-values
+        check-os-patch
+        ;;
+    version)
+        chart-version "${2:?usage: $0 version <tag>}"
+        ;;
+    package)
+        package "${2:?usage: $0 package <tag>}"
+        ;;
+    crd)
+        crd >"${CHART}/crds/plans.upgrade.cattle.io.yaml"
+        ;;
+    rendered)
+        os-patch-rendered >"${CHART}/examples/os-patch-rendered.yaml"
+        ;;
+    push)
+        : "${GITHUB_TOKEN:?}" "${GITHUB_ACTOR:?}"
+        chart-version "${2:?usage: $0 push <tag>}" >/dev/null
+        archive=$(package "$2")
+        # one container, because the login does not outlive it
+        printf '%s' "${GITHUB_TOKEN}" | docker run --rm -i --user "$(id -u):$(id -g)" -e HOME=/tmp -v "${PWD}:/repo" -w /repo \
+            --entrypoint sh "${HELM_IMAGE}" -c \
+            "helm registry login ghcr.io --username '${GITHUB_ACTOR}' --password-stdin && helm push '${archive}' 'oci://${REGISTRY}'"
+        ;;
+    pull)
+        version=$(chart-version "${2:?usage: $0 pull <tag>}")
+        # a fresh container has no credentials, so this is an anonymous pull
+        got=$(helm show chart "oci://${REGISTRY}/system-upgrade-controller" --version "${version}")
+        echo "${got}"
+        grep -qx "version: ${version}" <<<"${got}" && grep -qx "appVersion: $2" <<<"${got}" ||
+            die "the published chart is not version ${version} with appVersion $2"
+        ;;
+    *)
+        die "usage: $0 check | crd | rendered | version <tag> | package <tag> | push <tag> | pull <tag>"
+        ;;
+esac

@@ -1,0 +1,11 @@
+apiVersion: v2
+name: system-upgrade-controller
+description: GlueOps fork of rancher/system-upgrade-controller, where a Plan's spec.window gates every node
+type: application
+# Both are stamped at release time: version is the release tag without its leading "v",
+# appVersion is the release tag, which is also the default image tag.
+version: 0.0.0-dev
+appVersion: dev
+home: https://github.com/GlueOps/system-upgrade-controller
+sources:
+  - https://github.com/GlueOps/system-upgrade-controller

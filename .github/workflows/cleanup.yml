@@ -1,0 +1,48 @@
+name: Cleanup
+
+# Deletes the per-commit test builds (see dev-image.yml) once they are 5 days old: image tags
+# sha-<commit> and chart versions 0.0.0-sha-<commit>. Releases are never touched.
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Only log what would be deleted
+        type: boolean
+        default: false
+  # a change to this file shows what it would delete, without deleting anything
+  pull_request:
+    paths:
+      - .github/workflows/cleanup.yml
+
+permissions:
+  contents: read
+
+# the action must not run twice at once against the same package
+concurrency:
+  group: cleanup
+
+jobs:
+  cleanup:
+    name: Delete test builds older than 5 days
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      packages: write
+    steps:
+      # Each package must give this repository the Admin role (package settings, "Manage Actions
+      # access"), or GitHub refuses the deletions.
+      - name: Delete old test images and charts
+        uses: dataaxiom/ghcr-cleanup-action@ac45a8c04b1eb4b27974ca79a0a74f344c93664b # v1.3.0
+        with:
+          packages: system-upgrade-controller,system-upgrade-controller/system-upgrade-controller
+          delete-tags: sha-*,0.0.0-sha-*
+          # takes priority over every other rule: release tags and release chart versions
+          exclude-tags: '*-glueops.*'
+          delete-untagged: false
+          manifest-cache: false
+          # A pull request never deletes. It also ignores the age limit, so that its log shows every
+          # tag the patterns match, not only the ones that happen to be old today.
+          dry-run: ${{ github.event_name == 'pull_request' || inputs.dry-run == true }}
+          older-than: ${{ github.event_name == 'pull_request' && '1 second' || '5 days' }}

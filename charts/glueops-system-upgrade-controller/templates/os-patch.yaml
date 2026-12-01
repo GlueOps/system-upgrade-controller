@@ -1,0 +1,81 @@
+{{- /*
+GlueKube OS patching: the scripts that GlueOps' Plans run, and the access those scripts need beyond
+upstream's roles. The scripts, the alerts and the Plans all name this namespace.
+*/ -}}
+{{- $namespace := "glueops-core-system-upgrade-controller" }}
+{{- if or .Values.osPatch.enabled .Values.osPatch.prometheusRule.enabled }}
+{{- if ne .Release.Namespace $namespace }}
+{{- fail (printf "\n\nosPatch needs the release to be in namespace %s, not %s" $namespace .Release.Namespace) }}
+{{- end }}
+{{- end }}
+{{- if .Values.osPatch.enabled }}
+# Plans mount this Secret and hash its contents: any change to it, even one byte, starts a patch
+# round on every node. Argo CD must never prune or delete it while a Job could be running.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: os-patch-scripts
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+type: Opaque
+data:
+  {{- range $path, $_ := .Files.Glob "files/os-patch/*.sh" }}
+  {{ base $path }}: {{ $.Files.Get $path | b64enc }}
+  {{- end }}
+---
+# etcdctl runs inside the etcd static pods (check-etcd.sh).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: os-patch-etcd-check
+  namespace: kube-system
+rules:
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: os-patch-etcd-check
+  namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: os-patch-etcd-check
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.serviceAccount.name }}
+    namespace: {{ .Release.Namespace }}
+---
+# The os-patch-lock Lease (lock.sh). Upstream only allows get/update on its own Lease.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: os-patch-lock
+  namespace: {{ .Release.Namespace }}
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["os-patch-lock"]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: os-patch-lock
+  namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: os-patch-lock
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.serviceAccount.name }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- if .Values.osPatch.prometheusRule.enabled }}
+---
+{{ .Files.Get "files/os-patch/prometheusrule.yaml" }}
+{{- end }}
