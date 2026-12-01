@@ -6,7 +6,7 @@
 image:
   registry: ghcr.io        # "" for no registry prefix
   repository: glueops/system-upgrade-controller
-  tag: ""                  # "" uses the chart's appVersion, the release this chart was built for
+  tag: ""                  # "" uses the chart's appVersion, the release this chart was built for; quote a numeric tag
   digest: ""               # sha256:<64 hex>; the image is then pulled by digest
   override: ""             # a full image reference; when set, the four keys above are ignored
 
@@ -39,14 +39,6 @@ config:
   SYSTEM_UPGRADE_JOB_TTL_SECONDS_AFTER_FINISH: "900"
   SYSTEM_UPGRADE_PLAN_POLLING_INTERVAL: "15m"
 
-# The controller creates and updates the Plan CRD itself every time it starts, replacing all of the
-# CRD's labels and annotations. Install it from the chart only to have it exist before the
-# controller runs or to put annotations on it (they are restored at the next sync).
-crds:
-  install: false
-  keep: true               # helm.sh/resource-policy: keep, so uninstalling does not delete every Plan
-  annotations: {}
-
 # Off by default: Helm creates the release namespace itself. Under Argo CD, turn it on to keep the
 # Namespace a tracked object with its pod security label and your own annotations.
 namespace:
@@ -58,3 +50,11 @@ namespace:
 # Extra objects to deploy with the controller. A map is rendered exactly as written; a string is
 # rendered as a template first (it can use .Release, .Values and so on).
 extraObjects: []
+
+# GlueKube OS patching, for a release in namespace glueops-core-system-upgrade-controller: the
+# os-patch-scripts Secret that GlueOps' Plans mount, and the roles its scripts need. See the README;
+# examples/os-patch-values.yaml has the full set of values GlueOps deploys with.
+osPatch:
+  enabled: false
+  prometheusRule:
+    enabled: false         # alerts; only where the PrometheusRule CRD exists, or the install fails

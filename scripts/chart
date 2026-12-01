@@ -3,6 +3,7 @@
 #
 #   scripts/chart check            lint, compare the default render with upstream's manifests, test the values
 #   scripts/chart crd              rewrite the chart's CRD from pkg/crds/yaml/generated (after a resync)
+#   scripts/chart rendered         rewrite examples/os-patch-rendered.yaml (after an intended change to it)
 #   scripts/chart version <tag>    the chart version for an image tag (a release tag or sha-<commit>)
 #   scripts/chart package <tag>    package the chart for image <tag> into dist/chart/
 #   scripts/chart push <tag>       push that package to GHCR (CI only; needs GITHUB_TOKEN and GITHUB_ACTOR)
@@ -37,7 +38,7 @@ kustomize() {
 }
 
 template() {
-    helm template system-upgrade "${CHART}" --namespace system-upgrade "$@"
+    helm template system-upgrade "${CHART}" --namespace "${NAMESPACE:-system-upgrade}" "$@"
 }
 
 die() {
@@ -200,6 +201,48 @@ EOF
     echo "ok: a config change changes the pod's checksum annotation"
 }
 
+# What GlueOps' values deploy, without the CRD and with the scripts' contents left out (they are
+# checked byte for byte against the files instead).
+os-patch-rendered() {
+    NAMESPACE=glueops-core-system-upgrade-controller template --values "${CHART}/examples/os-patch-values.yaml" |
+        sed 's/^\(  [^ :]*\.sh\): .*/\1: <files\/os-patch>/'
+}
+
+# GlueKube OS patching: off by default, and with GlueOps' values it deploys the scripts unchanged.
+check-os-patch() {
+    local dir="${CHART}/files/os-patch" changed="starts a patch round on every cluster that upgrades to this chart.
+If it is intended, update SHA256SUMS in the same commit and say so in the PR."
+    (cd "${dir}" && sha256sum --quiet -c SHA256SUMS) || die "a script in ${dir} changed. That ${changed}"
+    diff <(cd "${dir}" && ls -- *.sh) <(awk '{print $2}' "${dir}/SHA256SUMS") ||
+        die "the scripts in ${dir} are not the ones listed in SHA256SUMS. Adding or removing one ${changed}"
+
+    local NAMESPACE=glueops-core-system-upgrade-controller values=(--values "${CHART}/examples/os-patch-values.yaml") script
+    helm lint --strict "${CHART}" --namespace "${NAMESPACE}" "${values[@]}" >/dev/null
+    expect "the Secret is kept by Argo CD" "argocd.argoproj.io/sync-options: Prune=false,Delete=false" "${values[@]}" --show-only templates/os-patch.yaml
+    # the Secret holds exactly the scripts, each byte for byte
+    diff <(cd "${dir}" && ls -- *.sh) <(sed -n '/^data:$/,/^---$/s/^  \([^ :]*\): .*/\1/p' "${OUT}/check/case.yaml") ||
+        die "the keys of the os-patch-scripts Secret are not exactly the scripts in ${dir}"
+    for script in "${dir}"/*.sh; do
+        grep -qxF "  $(basename "${script}"): $(base64 -w0 "${script}")" "${OUT}/check/case.yaml" ||
+            die "$(basename "${script}") does not reach the Secret byte for byte"
+    done
+    echo "ok: the Secret holds exactly the scripts, byte for byte"
+    expect "the roles the scripts need" "name: os-patch-etcd-check" "${values[@]}"
+    expect "the roles are bound to the ServiceAccount from values" "name: another-sa" "${values[@]}" \
+        --set serviceAccount.name=another-sa --show-only templates/os-patch.yaml
+    [ "$(grep -c 'name: another-sa$' "${OUT}/check/case.yaml")" = 2 ] || die "both os-patch RoleBindings should name the ServiceAccount from values"
+    expect "the alerts keep Prometheus' own templating" '{{ $labels.job_name }}' "${values[@]}"
+    expect "the alerts can be left out" "name: os-patch-lock" "${values[@]}" --set osPatch.prometheusRule.enabled=false
+    ! grep -q PrometheusRule "${OUT}/check/case.yaml" || die "osPatch.prometheusRule.enabled=false should render no PrometheusRule"
+    NAMESPACE=elsewhere expect-failure "osPatch in another namespace" "osPatch needs the release to be in namespace" --set osPatch.enabled=true
+    NAMESPACE=elsewhere expect-failure "the alerts in another namespace" "osPatch needs the release to be in namespace" --set osPatch.prometheusRule.enabled=true
+
+    diff -u "${CHART}/examples/os-patch-rendered.yaml" <(os-patch-rendered) ||
+        die "what examples/os-patch-values.yaml deploys has changed ('-' before, '+' now). This is GlueOps' production
+deployment: if the change is intended, run scripts/chart rendered and commit the result."
+    echo "ok: GlueOps' values render what examples/os-patch-rendered.yaml records"
+}
+
 # $1: an image tag. A release tag vX.Y.Z-glueops.N gives the chart version without the "v", because Helm
 # can only list, range over and lint versions that are plain SemVer. A branch commit's tag sha-<commit>
 # gives 0.0.0-sha-<commit>, which sorts below every release.
@@ -228,6 +271,7 @@ case "${1:-}" in
         helm lint --strict "${CHART}"
         check-drift
         check-values
+        check-os-patch
         ;;
     version)
         chart-version "${2:?usage: $0 version <tag>}"
@@ -237,6 +281,9 @@ case "${1:-}" in
         ;;
     crd)
         crd >"${CHART}/crds/plans.upgrade.cattle.io.yaml"
+        ;;
+    rendered)
+        os-patch-rendered >"${CHART}/examples/os-patch-rendered.yaml"
         ;;
     push)
         : "${GITHUB_TOKEN:?}" "${GITHUB_ACTOR:?}"
@@ -256,6 +303,6 @@ case "${1:-}" in
             die "the published chart is not version ${version} with appVersion $2"
         ;;
     *)
-        die "usage: $0 check | crd | version <tag> | package <tag> | push <tag> | pull <tag>"
+        die "usage: $0 check | crd | rendered | version <tag> | package <tag> | push <tag> | pull <tag>"
         ;;
 esac

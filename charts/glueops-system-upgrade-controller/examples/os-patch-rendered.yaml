@@ -1,0 +1,463 @@
+---
+# Source: system-upgrade-controller/templates/namespace.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: glueops-core-system-upgrade-controller
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+---
+# Source: system-upgrade-controller/templates/serviceaccount.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: glueops-core-system-upgrade-controller
+  namespace: glueops-core-system-upgrade-controller
+---
+# Source: system-upgrade-controller/templates/os-patch.yaml
+# Plans mount this Secret and hash its contents: any change to it, even one byte, starts a patch
+# round on every node. Argo CD must never prune or delete it while a Job could be running.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: os-patch-scripts
+  namespace: glueops-core-system-upgrade-controller
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+type: Opaque
+data:
+  check-etcd.sh: <files/os-patch>
+  lock.sh: <files/os-patch>
+  upgrade.sh: <files/os-patch>
+  wait-for-jobs.sh: <files/os-patch>
+  window.sh: <files/os-patch>
+---
+# Source: system-upgrade-controller/templates/configmap.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: default-controller-env
+  namespace: glueops-core-system-upgrade-controller
+data:
+  SYSTEM_UPGRADE_JOB_KUBECTL_IMAGE: "rancher/kubectl:v1.35.6"
+  SYSTEM_UPGRADE_CONTROLLER_DEBUG: "false"
+  SYSTEM_UPGRADE_CONTROLLER_LEADER_ELECT: "true"
+  SYSTEM_UPGRADE_CONTROLLER_THREADS: "2"
+  SYSTEM_UPGRADE_JOB_ACTIVE_DEADLINE_SECONDS: "900"
+  SYSTEM_UPGRADE_JOB_ACTIVE_DEADLINE_SECONDS_MAX: "0"
+  SYSTEM_UPGRADE_JOB_BACKOFF_LIMIT: "3"
+  SYSTEM_UPGRADE_JOB_IMAGE_PULL_POLICY: "IfNotPresent"
+  SYSTEM_UPGRADE_JOB_KUBECTL_IMAGE_WINDOWS: ""
+  SYSTEM_UPGRADE_JOB_PRIVILEGED: "true"
+  SYSTEM_UPGRADE_JOB_TTL_SECONDS_AFTER_FINISH: "604800"
+  SYSTEM_UPGRADE_PLAN_POLLING_INTERVAL: "15m"
+---
+# Source: system-upgrade-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: system-upgrade-controller
+rules:
+- apiGroups:
+  - batch
+  resources:
+  - jobs
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - "apiextensions.k8s.io"
+  resources:
+  - customresourcedefinitions
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - patch
+  - update
+- apiGroups:
+  - ""
+  resources:
+  - namespaces
+  - nodes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - nodes
+  verbs:
+  - update
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - get
+  - create
+  - patch
+  - update
+- apiGroups:
+  - "coordination.k8s.io"
+  resources:
+  - leases
+  verbs:
+  - create
+- apiGroups:
+  - "coordination.k8s.io"
+  resources:
+  - leases
+  resourceNames:
+  - "system-upgrade-controller"
+  verbs:
+  - get
+  - update
+- apiGroups:
+  - upgrade.cattle.io
+  resources:
+  - plans
+  - plans/status
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - patch
+  - update
+  - delete
+---
+# Source: system-upgrade-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: system-upgrade-controller-drainer
+rules:
+  # Needed to evict pods
+  - apiGroups:
+      - ""
+    resources:
+      - "pods/eviction"
+    verbs:
+      - "create"
+  # Needed to list/delete pods by Node
+  - apiGroups:
+      - ""
+    resources:
+      - "pods"
+    verbs:
+      - "get"
+      - "list"
+      - "delete"
+  # Needed to cordon Nodes
+  - apiGroups:
+      - ""
+    resources:
+      - "nodes"
+    verbs:
+      - "get"
+      - "patch"
+  # Needed to determine Pod owners
+  - apiGroups:
+      - "apps"
+    resources:
+      - "statefulsets"
+      - "daemonsets"
+      - "replicasets"
+    verbs:
+      - "get"
+      - "list"
+---
+# Source: system-upgrade-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: system-upgrade-drainer
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system-upgrade-controller-drainer
+subjects:
+- kind: ServiceAccount
+  name: glueops-core-system-upgrade-controller
+  namespace: glueops-core-system-upgrade-controller
+---
+# Source: system-upgrade-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: system-upgrade
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system-upgrade-controller
+subjects:
+- kind: ServiceAccount
+  name: glueops-core-system-upgrade-controller
+  namespace: glueops-core-system-upgrade-controller
+---
+# Source: system-upgrade-controller/templates/os-patch.yaml
+# etcdctl runs inside the etcd static pods (check-etcd.sh).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: os-patch-etcd-check
+  namespace: kube-system
+rules:
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+---
+# Source: system-upgrade-controller/templates/os-patch.yaml
+# The os-patch-lock Lease (lock.sh). Upstream only allows get/update on its own Lease.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: os-patch-lock
+  namespace: glueops-core-system-upgrade-controller
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["os-patch-lock"]
+    verbs: ["get", "update"]
+---
+# Source: system-upgrade-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: system-upgrade-controller
+  namespace: glueops-core-system-upgrade-controller
+rules:
+- apiGroups:
+  - batch
+  resources:
+  - jobs
+  verbs:
+  - create
+  - delete
+  - deletecollection
+  - patch
+  - update
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
+  - list
+  - watch
+---
+# Source: system-upgrade-controller/templates/os-patch.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: os-patch-etcd-check
+  namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: os-patch-etcd-check
+subjects:
+  - kind: ServiceAccount
+    name: glueops-core-system-upgrade-controller
+    namespace: glueops-core-system-upgrade-controller
+---
+# Source: system-upgrade-controller/templates/os-patch.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: os-patch-lock
+  namespace: glueops-core-system-upgrade-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: os-patch-lock
+subjects:
+  - kind: ServiceAccount
+    name: glueops-core-system-upgrade-controller
+    namespace: glueops-core-system-upgrade-controller
+---
+# Source: system-upgrade-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: system-upgrade
+  namespace: glueops-core-system-upgrade-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: system-upgrade-controller
+subjects:
+- kind: ServiceAccount
+  name: glueops-core-system-upgrade-controller
+  namespace: glueops-core-system-upgrade-controller
+---
+# Source: system-upgrade-controller/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: system-upgrade-controller
+  namespace: glueops-core-system-upgrade-controller
+spec:
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      upgrade.cattle.io/controller: system-upgrade-controller
+  template:
+    metadata:
+      annotations:
+        # the controller reads its settings only at start
+        checksum/config: e41ee161fb9149fb6de2b5a28c0e442342ddafc91e4308793632e1e26b1a09b9
+      labels:
+        app.kubernetes.io/component: controller
+        app.kubernetes.io/name: system-upgrade-controller
+        upgrade.cattle.io/controller: system-upgrade-controller # necessary to avoid drain
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: "node-role.kubernetes.io/control-plane"
+                    operator: "Exists"
+                  - key: "kubernetes.io/os"
+                    operator: "In"
+                    values:
+                      - "linux"
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: "kubernetes.io/hostname"
+              labelSelector:
+                matchExpressions:
+                  - key: "app.kubernetes.io/name"
+                    operator: "In"
+                    values:
+                      - "system-upgrade-controller"
+      serviceAccountName: glueops-core-system-upgrade-controller
+      tolerations:
+        - key: "CriticalAddonsOnly"
+          operator: "Exists"
+        - key: "node-role.kubernetes.io/master"
+          operator: "Exists"
+          effect: "NoSchedule"
+        - key: "node-role.kubernetes.io/controlplane"
+          operator: "Exists"
+          effect: "NoSchedule"
+        - key: "node-role.kubernetes.io/control-plane"
+          operator: "Exists"
+          effect: "NoSchedule"
+        - key: "node-role.kubernetes.io/etcd"
+          operator: "Exists"
+          effect: "NoExecute"
+      containers:
+        - name: system-upgrade-controller
+          image: "ghcr.io/glueops/system-upgrade-controller:dev"
+          imagePullPolicy: IfNotPresent
+          resources:
+            limits:
+              memory: 256Mi
+            requests:
+              cpu: 10m
+              memory: 64Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            seccompProfile:
+              type: RuntimeDefault
+            capabilities:
+              drop:
+                - ALL
+          envFrom:
+            - configMapRef:
+                name: default-controller-env
+          env:
+            - name: SYSTEM_UPGRADE_CONTROLLER_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['upgrade.cattle.io/controller']
+            - name: SYSTEM_UPGRADE_CONTROLLER_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: SYSTEM_UPGRADE_CONTROLLER_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          volumeMounts:
+            - name: etc-ssl
+              mountPath: /etc/ssl
+              readOnly: true
+            - name: etc-pki
+              mountPath: /etc/pki
+              readOnly: true
+            - name: etc-ca-certificates
+              mountPath: /etc/ca-certificates
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: etc-ssl
+          hostPath:
+            path: /etc/ssl
+            type: DirectoryOrCreate
+        - name: etc-pki
+          hostPath:
+            path: /etc/pki
+            type: DirectoryOrCreate
+        - name: etc-ca-certificates
+          hostPath:
+            path: /etc/ca-certificates
+            type: DirectoryOrCreate
+        - name: tmp
+          emptyDir: {}
+---
+# Source: system-upgrade-controller/templates/os-patch.yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: os-patching
+  namespace: glueops-core-system-upgrade-controller
+spec:
+  groups:
+    - name: os-patching
+      rules:
+        # A failed Job leaves its node cordoned and stops every other node of that Plan.
+        # Failed Jobs are kept 7 days (SYSTEM_UPGRADE_JOB_TTL_SECONDS_AFTER_FINISH).
+        - alert: OSPatchJobFailed
+          expr: |
+            kube_job_status_failed{namespace="glueops-core-system-upgrade-controller", job_name=~"apply-.*"} > 0
+          labels:
+            severity: critical
+          annotations:
+            summary: "OS patch Job {{ $labels.job_name }} failed"
+            description: >-
+              Its node is still cordoned and the Plan is stuck until someone acts.
+              See "When a Job fails" in the README of
+              https://github.com/GlueOps/old-system-upgrade-controller/tree/add-os-patching
+
+        # Catches what the alert above can't: a Job deleted before anyone looked, or one still
+        # waiting. A worker can be cordoned for WAIT_TIMEOUT_HOURS (40h), then until the next window
+        # (up to 7d), so a normal round stays under 9d.
+        - alert: OSPatchNodeCordonedTooLong
+          expr: |
+            kube_node_spec_unschedulable == 1
+          for: 9d
+          labels:
+            severity: warning
+          annotations:
+            summary: "Node {{ $labels.node }} has been cordoned for more than 9 days"
+            description: >-
+              Possibly left behind by a failed or deleted OS patch Job.
+              See "When a Job fails" in the README of
+              https://github.com/GlueOps/old-system-upgrade-controller/tree/add-os-patching

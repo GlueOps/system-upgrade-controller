@@ -1,0 +1,38 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: os-patching
+  namespace: glueops-core-system-upgrade-controller
+spec:
+  groups:
+    - name: os-patching
+      rules:
+        # A failed Job leaves its node cordoned and stops every other node of that Plan.
+        # Failed Jobs are kept 7 days (SYSTEM_UPGRADE_JOB_TTL_SECONDS_AFTER_FINISH).
+        - alert: OSPatchJobFailed
+          expr: |
+            kube_job_status_failed{namespace="glueops-core-system-upgrade-controller", job_name=~"apply-.*"} > 0
+          labels:
+            severity: critical
+          annotations:
+            summary: "OS patch Job {{ $labels.job_name }} failed"
+            description: >-
+              Its node is still cordoned and the Plan is stuck until someone acts.
+              See "When a Job fails" in the README of
+              https://github.com/GlueOps/old-system-upgrade-controller/tree/add-os-patching
+
+        # Catches what the alert above can't: a Job deleted before anyone looked, or one still
+        # waiting. A worker can be cordoned for WAIT_TIMEOUT_HOURS (40h), then until the next window
+        # (up to 7d), so a normal round stays under 9d.
+        - alert: OSPatchNodeCordonedTooLong
+          expr: |
+            kube_node_spec_unschedulable == 1
+          for: 9d
+          labels:
+            severity: warning
+          annotations:
+            summary: "Node {{ $labels.node }} has been cordoned for more than 9 days"
+            description: >-
+              Possibly left behind by a failed or deleted OS patch Job.
+              See "When a Job fails" in the README of
+              https://github.com/GlueOps/old-system-upgrade-controller/tree/add-os-patching

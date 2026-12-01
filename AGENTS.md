@@ -25,7 +25,12 @@ Two things are published, both by release tag `<upstream tag>-glueops.<N>`:
   Rancher's own chart: it binds cluster-admin and hard-codes `cattle-system`. Never edit, install or
   publish it, and never copy files from it; it stays identical to the upstream tag.
 - With default values the fork's chart renders exactly upstream's manifests (CI checks this). A GlueOps
-  preference goes in the consumer's values, not in the chart's defaults.
+  preference goes in the consumer's values, not in the chart's defaults; GlueKube OS patching is in the
+  chart but off by default (`osPatch.enabled`).
+- Never change, reformat or re-save the scripts in `charts/glueops-system-upgrade-controller/files/os-patch/`
+  as a side effect. The Plans hash the Secret built from them, so one changed byte starts a patch round
+  on every node of every cluster that upgrades to the chart. A deliberate change updates `SHA256SUMS` in
+  the same commit and is called out in the PR.
 - No other behaviour change, and no CRD, API or manifest schema change.
 - No PRs or issues against rancher/system-upgrade-controller. Push only to GlueOps/system-upgrade-controller.
 - Docker and k3d only. Go, linters, kubectl and ginkgo run in containers; clusters are k3d clusters.
@@ -57,6 +62,8 @@ Two things are published, both by release tag `<upstream tag>-glueops.<N>`:
 | `scripts/image-exists` | tells the image workflows whether a tag is already on GHCR |
 | `package/Dockerfile` | upstream's, with `unit-test`, `golangci-lint` and `validate` stages appended |
 | `charts/glueops-system-upgrade-controller/` | the fork's chart. `crds/` holds the generated CRD plus one Argo CD annotation, written by `scripts/chart crd` |
+| `charts/glueops-system-upgrade-controller/files/os-patch/` | GlueKube OS patching: the scripts for the `os-patch-scripts` Secret (checksums in `SHA256SUMS`) and the alerts |
+| `charts/glueops-system-upgrade-controller/examples/os-patch-values.yaml` | the values GlueOps deploys with; `os-patch-rendered.yaml` beside it records what they render, and CI fails if that changes (`scripts/chart rendered` rewrites it) |
 | `scripts/chart` | checks, packages, pushes and pulls the chart. Holds the helm pin |
 | `.github/workflows/test.yml`, `image.yml`, `dev-image.yml` | the only workflows; upstream's are deleted |
 
@@ -235,6 +242,11 @@ Resync report checklist:
   Argo CD needs (`Prune=false,Delete=false`) is built in.
 - In `extraObjects`, maps are rendered as written and only strings are templates, so content such as
   Prometheus' `{{ $labels.x }}` needs no escaping.
+- GlueKube OS patching (scripts Secret, its two roles, alerts) is in the chart behind `osPatch.*`, tied
+  to namespace `glueops-core-system-upgrade-controller`. The scripts were taken unchanged from
+  GlueOps/old-system-upgrade-controller at `a6a938f`, which is what was deployed, so moving a cluster to
+  the chart starts no round. `window.sh` is redundant with the patched controller but stays until it is
+  removed on purpose. The runbook the alerts point to and the example Plans are still in that repo.
 - Every pushed branch commit also gets an untested chart, version `0.0.0-sha-<full commit>`, which
   installs that commit's image. The `0.0.0-` prefix keeps it below every release.
 - A tag ruleset on `v*-glueops.*` (restrict creation, block update and deletion) is recommended but not

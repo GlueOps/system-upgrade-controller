@@ -33,6 +33,7 @@ helm install system-upgrade oci://ghcr.io/glueops/system-upgrade-controller/syst
 | `config` | upstream's | Controller settings by `SYSTEM_UPGRADE_*` name. Read only when the controller starts, so the pod restarts when they change. `null` leaves a key out |
 | `namespace.create`, `namespace.labels`, `namespace.annotations` | `false`, the pod security label, none | See below |
 | `extraObjects` | none | More objects to deploy. A map is rendered exactly as written; a string is rendered as a template first |
+| `osPatch.enabled`, `osPatch.prometheusRule.enabled` | `false`, `false` | GlueKube OS patching, see below |
 
 Pin by digest in production:
 
@@ -63,6 +64,29 @@ keep the Namespace a tracked object carrying the pod security label and your own
 A change to `config` or `kubectl.image` restarts the controller. Do it between rounds, when no Plan
 has a node in `status.applying`.
 
+## GlueKube OS patching
+
+`osPatch.enabled` adds what GlueOps' OS patching Plans need on top of the controller: the
+`os-patch-scripts` Secret holding the scripts in [files/os-patch](files/os-patch), and the two roles
+those scripts use (the `os-patch-lock` Lease, and `pods/exec` in `kube-system` for the etcd check).
+`osPatch.prometheusRule.enabled` adds alerts for a failed Job and a node cordoned too long. They need
+kube-state-metrics, and the PrometheusRule CRD from prometheus-operator: on a cluster without that CRD,
+leave the switch off, or the whole install or Argo CD sync fails.
+
+- The release must be in namespace `glueops-core-system-upgrade-controller`: the scripts, the alerts
+  and the Plans name it. The render fails anywhere else.
+- [examples/os-patch-values.yaml](examples/os-patch-values.yaml) is the full set of values GlueOps
+  deploys with. With it the chart renders the same objects as the kustomize deployment it replaces:
+  [examples/os-patch-rendered.yaml](examples/os-patch-rendered.yaml), which CI keeps in step.
+- **The Plans hash the Secret.** A chart version that changes any script starts a patch round on every
+  node when a cluster upgrades to it. Pin the chart version per cluster and move clusters one at a time.
+  The scripts changed in a chart version if the commits since the previous release touch
+  `files/os-patch/SHA256SUMS`.
+- Turn `osPatch.enabled` off, or uninstall the release, only between rounds. Argo CD keeps the Secret
+  (it is annotated `Prune=false,Delete=false`), but Helm deletes it along with the roles and the
+  ServiceAccount, and a Job whose pod restarts after that hangs with its node cordoned.
+- The Plans themselves are not part of the chart.
+
 ## Argo CD
 
 ```yaml
@@ -75,7 +99,7 @@ spec:
   project: default
   destination:
     name: acmecorp
-    namespace: system-upgrade
+    namespace: glueops-core-system-upgrade-controller
   source:
     repoURL: ghcr.io/glueops/system-upgrade-controller
     chart: system-upgrade-controller
@@ -83,32 +107,7 @@ spec:
     helm:
       releaseName: system-upgrade
       valuesObject:
-        kubectl:
-          image: {tag: v1.35.6}
-        resources:
-          requests: {cpu: 10m, memory: 64Mi}
-          limits: {memory: 256Mi}
-        config:
-          SYSTEM_UPGRADE_JOB_IMAGE_PULL_POLICY: IfNotPresent
-          SYSTEM_UPGRADE_JOB_BACKOFF_LIMIT: "3"
-          SYSTEM_UPGRADE_JOB_TTL_SECONDS_AFTER_FINISH: "604800"
-          SYSTEM_UPGRADE_JOB_ACTIVE_DEADLINE_SECONDS_MAX: "0"
-        namespace:
-          create: true
-          annotations: {argocd.argoproj.io/sync-options: "Prune=false,Delete=false"}
-        extraObjects:
-          # rendered as written, so Prometheus' own {{ $labels.x }} needs no escaping
-          - apiVersion: monitoring.coreos.com/v1
-            kind: PrometheusRule
-            metadata: {name: os-patch, namespace: system-upgrade}
-            spec:
-              groups:
-                - name: os-patch
-                  rules:
-                    - alert: OSPatchJobFailed
-                      expr: kube_job_failed{namespace="system-upgrade", condition="true"} > 0
-                      annotations:
-                        summary: 'Job {{ $labels.job_name }} failed'
+        # the contents of examples/os-patch-values.yaml, with kubectl.image.tag set for this cluster
   syncPolicy:
     automated: {prune: true, selfHeal: true}
 ```
@@ -118,14 +117,17 @@ back.
 
 ### Moving an existing Application to the chart
 
-An Application that deploys upstream's manifests owns the Namespace and, usually, the CRD. If either
-drops out of what the Application renders and pruning is on, Argo CD deletes it, and with it every
-Plan, Secret and running Job. So:
+An Application that deploys upstream's manifests owns the Namespace and, usually, the CRD; GlueOps'
+kustomize deployment also owns the scripts Secret and its roles. Whatever drops out of what the
+Application renders is deleted once pruning is on: without the Namespace or the CRD every Plan and
+running Job goes, and without the roles the next Jobs fail. So:
 
 1. Do it between rounds, when no Plan has a node in `status.applying`.
 2. Keep the Application's name and destination namespace. Set `serviceAccount.name` to the one deployed
-   today, and `namespace.create: true` with the `Prune=false,Delete=false` annotation, as in the example
-   above. The chart's object names are upstream's, so everything else is adopted in place.
+   today, and `namespace.create: true` with the `Prune=false,Delete=false` annotation. For GlueOps'
+   deployment use `examples/os-patch-values.yaml`, which also sets `osPatch.enabled`. The chart's object
+   names are the deployed ones, so everything is adopted in place, and the Secret's contents do not
+   change, so no patch round starts.
 3. Turn automated pruning off, change the Application's `source` to the chart, and look at
    `argocd app diff`.
 4. Sync, and check that the Namespace and the CRD are in sync and that nothing you want to keep is
