@@ -8,11 +8,11 @@ rancher/system-upgrade-controller. With default values it creates exactly what u
 
 ```sh
 helm install system-upgrade oci://ghcr.io/glueops/system-upgrade-controller/system-upgrade-controller \
-  --version 0.21.1-glueops.2 --namespace system-upgrade --create-namespace
+  --version 0.21.1-glueops.4 --namespace system-upgrade --create-namespace
 ```
 
 - **Always pass `--version`.** A chart version is the release tag without its `v`
-  (`v0.21.1-glueops.2` is chart `0.21.1-glueops.2`). To Helm that is a pre-release of `0.21.1`, so an
+  (`v0.21.1-glueops.4` is chart `0.21.1-glueops.4`). To Helm that is a pre-release of `0.21.1`, so an
   install without `--version`, or with a plain range, finds nothing.
 - The chart installs the image of the same release unless `image.*` says otherwise.
 - To try a branch, every pushed commit has an untested chart at `--version 0.0.0-sha-<full commit>`,
@@ -76,7 +76,7 @@ leave the switch off, or the whole install or Argo CD sync fails.
 - The release must be in namespace `glueops-core-system-upgrade-controller`: the scripts, the alerts
   and the Plans name it. The render fails anywhere else.
 - [examples/os-patch-values.yaml](examples/os-patch-values.yaml) is the full set of values GlueOps
-  deploys with. With it the chart renders the same objects as the kustomize deployment it replaces:
+  deploys with. With it the chart renders the same objects as GlueOps' kustomize deployment:
   [examples/os-patch-rendered.yaml](examples/os-patch-rendered.yaml), which CI keeps in step.
 - **The Plans hash the Secret.** A chart version that changes any script starts a patch round on every
   node when a cluster upgrades to it. Pin the chart version per cluster and move clusters one at a time.
@@ -85,7 +85,11 @@ leave the switch off, or the whole install or Argo CD sync fails.
 - Turn `osPatch.enabled` off, or uninstall the release, only between rounds. Argo CD keeps the Secret
   (it is annotated `Prune=false,Delete=false`), but Helm deletes it along with the roles and the
   ServiceAccount, and a Job whose pod restarts after that hangs with its node cordoned.
-- The Plans themselves are not part of the chart.
+- The Plans themselves are not part of the chart: copy
+  [examples/os-patch-plans.yaml](examples/os-patch-plans.yaml) per cluster. They follow a release
+  channel, so publishing a release starts a patch round.
+- [OS-PATCHING.md](OS-PATCHING.md) is the runbook: starting a round, pausing a Plan, abandoning a
+  round, and what to do when a Job fails. The alerts link to it.
 
 ## Argo CD
 
@@ -103,7 +107,7 @@ spec:
   source:
     repoURL: ghcr.io/glueops/system-upgrade-controller
     chart: system-upgrade-controller
-    targetRevision: 0.21.1-glueops.2          # exact version; ranges do not match pre-release versions
+    targetRevision: 0.21.1-glueops.4          # exact version; ranges do not match pre-release versions
     helm:
       releaseName: system-upgrade
       valuesObject:

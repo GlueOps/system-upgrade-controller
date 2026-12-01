@@ -1,0 +1,119 @@
+# The two OS patching Plans (control-plane nodes and workers). Copy per cluster, change the fields
+# marked "cluster", then
+#   kubectl apply -f <cluster>-plans.yaml
+# Needs the chart installed with examples/os-patch-values.yaml first (controller, CRD, the
+# os-patch-scripts Secret and its roles). How to run rounds, pause and deal with a failed Job:
+# OS-PATCHING.md next to the chart's README.
+#
+# Editing a Plan while one of its Jobs runs can kill that Job in the middle of apt: read "Day to
+# day" in OS-PATCHING.md first.
+---
+# Control-plane nodes, one at a time, only while etcd and every control plane are healthy.
+apiVersion: upgrade.cattle.io/v1
+kind: Plan
+metadata:
+  name: ubuntu-upgrade-masters
+  namespace: glueops-core-system-upgrade-controller
+spec:
+  nodeSelector:
+    matchExpressions:
+      - {key: node-role.kubernetes.io/control-plane, operator: Exists}
+      - {key: gluekube.io/os-patch, operator: NotIn, values: ["disabled"]}
+  concurrency: 1
+  # Only keeps two SUC Jobs off the same node. One node at a time across both Plans is done by
+  # the os-patch-lock Lease (files/os-patch/lock.sh).
+  exclusive: true
+  # 8d: up to 7d for the next window (one day a week) + up to 2h etcd wait + the lock (another
+  # node's drain, patch and reboot, ~3h) + 3h for this node's drain, apt and reboot (the prepare
+  # script won't start the drain with less than DISRUPTION_BUDGET_MINUTES left).
+  # cluster: can be lower when the window is open more often (max gap between windows + 8h).
+  jobActiveDeadlineSecs: 691200
+  postCompleteDelay: "3m"        # let a rebooted node settle before the next one starts
+  # cluster: the release channel, https://github.com/<org>/<repository>/releases/latest. Publishing a
+  # release there starts a round; see OS-PATCHING.md. The placeholder resolves nowhere, on purpose.
+  channel: https://example.invalid/set-the-channel/releases/latest
+  tolerations:
+    - operator: Exists
+  serviceAccountName: glueops-core-system-upgrade-controller
+  # cluster: days are OR (any listed day, startTime-endTime each). No node starts outside the window,
+  # and the prepare scripts check it again right before the drain; a node already draining or
+  # patching when it closes carries on.
+  window:
+    days: ["monday", "friday"]
+    startTime: "09:00"
+    endTime: "15:00"
+    timeZone: "UTC"
+  secrets:
+    - name: os-patch-scripts
+      path: /host/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts
+  drain:
+    deleteEmptydirData: true
+    force: true
+    ignoreDaemonSets: true
+    timeout: 30m
+  prepare:
+    image: alpine/k8s:1.35.9     # kubectl + sh; keep near the cluster version
+    command: ["sh"]
+    args: ["/host/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts/check-etcd.sh"]
+  upgrade:
+    image: ubuntu:24.04          # only used to chroot into the host
+    command: ["chroot", "/host"]
+    args: ["sh", "/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts/upgrade.sh"]
+    envs:
+      - {name: PATCH_MODE, value: "security"}   # cluster: security (unattended-upgrade, security pockets only) | full (dist-upgrade)
+      - {name: HOLD_PACKAGES, value: ""}        # cluster: extra holds, space-separated
+---
+# Workers, one at a time: cordon, wait for Job pods, drain, patch, reboot if needed.
+apiVersion: upgrade.cattle.io/v1
+kind: Plan
+metadata:
+  name: ubuntu-upgrade-workers
+  namespace: glueops-core-system-upgrade-controller
+spec:
+  nodeSelector:
+    matchExpressions:
+      - {key: node-role.kubernetes.io/control-plane, operator: DoesNotExist}
+      - {key: kubernetes.io/os, operator: In, values: ["linux"]}
+      - {key: gluekube.io/os-patch, operator: NotIn, values: ["disabled"]}
+      # cluster: e.g. limit to one pool: {key: pool, operator: In, values: [batch]}
+  concurrency: 1
+  exclusive: true                # see the masters Plan
+  # 17d: up to 7d for a window before the cordon + WAIT_TIMEOUT_HOURS (40h) + up to 7d for a window
+  # after the wait + etcd (2h) + the lock (~3h) + drain, apt, reboot (3h). cluster: keep above
+  # 2 x (max gap between windows) + WAIT_TIMEOUT_HOURS + 8h.
+  jobActiveDeadlineSecs: 1468800
+  postCompleteDelay: "2m"
+  # cluster: the release channel, https://github.com/<org>/<repository>/releases/latest. Publishing a
+  # release there starts a round; see OS-PATCHING.md. The placeholder resolves nowhere, on purpose.
+  channel: https://example.invalid/set-the-channel/releases/latest
+  tolerations:
+    - operator: Exists
+  serviceAccountName: glueops-core-system-upgrade-controller
+  window:                        # cluster
+    days: ["monday", "wednesday"]
+    startTime: "09:00"
+    endTime: "15:00"
+    timeZone: "UTC"
+  secrets:
+    - name: os-patch-scripts
+      path: /host/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts
+  drain:
+    deleteEmptydirData: true
+    force: true
+    ignoreDaemonSets: true
+    timeout: 1h
+  prepare:
+    image: alpine/k8s:1.35.9
+    command: ["sh"]
+    args: ["/host/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts/wait-for-jobs.sh"]
+    envs:
+      - {name: WAIT_TIMEOUT_HOURS, value: "40"}   # cluster: give up after this (node stays cordoned)
+      - {name: POLL_SECONDS, value: "300"}
+      - {name: BLOCKING_LABEL, value: "gluekube.io/drain-blocking"}   # <label>=true pods block too
+  upgrade:
+    image: ubuntu:24.04
+    command: ["chroot", "/host"]
+    args: ["sh", "/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts/upgrade.sh"]
+    envs:
+      - {name: PATCH_MODE, value: "security"}   # cluster: same as the masters Plan
+      - {name: HOLD_PACKAGES, value: ""}        # cluster

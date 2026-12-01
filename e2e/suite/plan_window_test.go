@@ -3,8 +3,14 @@ package suite_test
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"slices"
 	"sort"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -18,6 +24,7 @@ import (
 	upgradeapi "github.com/rancher/system-upgrade-controller/pkg/apis/upgrade.cattle.io"
 	upgradeapiv1 "github.com/rancher/system-upgrade-controller/pkg/apis/upgrade.cattle.io/v1"
 	upgradejob "github.com/rancher/system-upgrade-controller/pkg/upgrade/job"
+	upgradeplan "github.com/rancher/system-upgrade-controller/pkg/upgrade/plan"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
 )
 
@@ -164,7 +171,8 @@ var _ = Describe("Plan Window", Label("window"), func() {
 	createPlan := func(plan *upgradeapiv1.Plan) *upgradeapiv1.Plan {
 		created, err := e2e.CreatePlan(plan)
 		Expect(err).ToNot(HaveOccurred())
-		created, err = e2e.WaitForPlanCondition(created.Name, resolved, 30*time.Second)
+		// two minutes: the round specs create their Plan right after restarting the controller
+		created, err = e2e.WaitForPlanCondition(created.Name, resolved, 2*time.Minute)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(resolved.IsTrue(created)).To(BeTrue())
 		Expect(created.Status.LatestHash).ToNot(BeEmpty())
@@ -514,6 +522,199 @@ var _ = Describe("Plan Window", Label("window"), func() {
 			Should(Equal([]string{node}), "the failed node, and only that node, should get a Job for the new version")
 
 		finishUntilCompleteOn(plan, "3.18", 6*time.Minute)
+	})
+
+	// A channel whose latest version the spec can change, answering like a "latest release" link does.
+	var channelRequests atomic.Int64
+	newChannel := func(version string) (string, func(string)) {
+		channelRequests.Store(0)
+		var latest atomic.Value
+		latest.Store(version)
+		hostname, err := os.Hostname()
+		Expect(err).ToNot(HaveOccurred())
+		listener, err := net.Listen("tcp", net.JoinHostPort(hostname, "0"))
+		Expect(err).ToNot(HaveOccurred())
+		server := &httptest.Server{Listener: listener, Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			channelRequests.Add(1)
+			w.Header().Set("Location", "/releases/tag/"+latest.Load().(string))
+			w.WriteHeader(http.StatusFound)
+		})}}
+		server.Start()
+		DeferCleanup(server.Close)
+		return server.URL, func(v string) { latest.Store(v) }
+	}
+	// The round specs would otherwise wait up to 15 minutes each time the channel is asked. This is
+	// the only controller timing the suite changes, with the owner's agreement; see AGENTS.md.
+	// The controller ignores an interval of a minute or less.
+	const channelPoll = 61 * time.Second
+	pollChannelOften := func() {
+		name := e2e.Namespace.Name
+		deployments := e2e.ClientSet.AppsV1().Deployments(name)
+		Eventually(func() error {
+			deployment, err := deployments.Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			container := &deployment.Spec.Template.Spec.Containers[0]
+			container.Env = append(container.Env, v1.EnvVar{Name: "SYSTEM_UPGRADE_PLAN_POLLING_INTERVAL", Value: channelPoll.String()})
+			_, err = deployments.Update(ctx, deployment, metav1.UpdateOptions{})
+			return err
+		}).WithTimeout(10 * time.Second).Should(Succeed())
+		Eventually(func() (bool, error) {
+			deployment, err := deployments.Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				return false, err
+			}
+			status := deployment.Status
+			return status.ObservedGeneration == deployment.Generation && status.Replicas == 1 && status.UpdatedReplicas == 1 && status.ReadyReplicas == 1, nil
+		}).WithTimeout(2*time.Minute).WithPolling(2*time.Second).Should(BeTrue(), "the controller did not restart with the new polling interval")
+	}
+	newChannelPlan := func(name, channel string) *upgradeapiv1.Plan {
+		plan := newPlan(name, holdScript)
+		plan.Spec.Version = ""
+		plan.Spec.Channel = channel
+		return plan
+	}
+	annotate := func(plan *upgradeapiv1.Plan, key, value string) {
+		updatePlan(plan, func(p *upgradeapiv1.Plan) {
+			if value == "" {
+				delete(p.Annotations, key)
+				return
+			}
+			if p.Annotations == nil {
+				p.Annotations = map[string]string{}
+			}
+			p.Annotations[key] = value
+		})
+	}
+	latestVersion := func(plan *upgradeapiv1.Plan) func() (string, error) {
+		return func() (string, error) {
+			latest, err := e2e.GetPlan(plan.Name, metav1.GetOptions{})
+			if err != nil {
+				return "", err
+			}
+			return latest.Status.LatestVersion, nil
+		}
+	}
+	// the versions the Plan has reported a finished round for
+	completedRounds := func(plan *upgradeapiv1.Plan) []string {
+		events, err := planEvents(plan, "Complete")()
+		Expect(err).ToNot(HaveOccurred())
+		var versions []string
+		for _, event := range events {
+			versions = append(versions, strings.TrimSuffix(strings.Fields(strings.TrimPrefix(event.Message, "Jobs complete for version "))[0], "."))
+		}
+		sort.Strings(versions)
+		return versions
+	}
+
+	It("keeps a round on one version when the channel moves on", Label("rounds", "round-held"), func() {
+		pollChannelOften()
+		channel, release := newChannel("r1")
+		created := time.Now()
+		By(fmt.Sprintf("creating a Plan at %s that follows a channel, whose pods run until they are told to finish", stamp(created)))
+		plan := createPlan(newChannelPlan("rounds-", channel))
+		Expect(plan.Status.LatestVersion).To(Equal("r1"))
+		first := waitForJobs(plan, 1, time.Minute, "no Job was created")[0]
+
+		By(fmt.Sprintf("releasing r2 at %s with one node in progress, pausing the Plan and finishing that node", stamp(time.Now())))
+		release("r2")
+		annotate(plan, upgradeplan.AnnotationPause, "true")
+		// This is the assertion that fails on unmodified upstream, which adopts r2 the next time it asks the
+		// channel. The node is finished from inside it, so that upstream fails here however slow the pod is.
+		Consistently(func() (string, error) {
+			_ = tellToFinish(plan, first)
+			return latestVersion(plan)()
+		}).WithTimeout(channelPoll+30*time.Second).WithPolling(2*time.Second).
+			Should(Equal("r1"), "REGRESSION: a channel version was adopted before the round was complete")
+		waitForJobComplete(plan, first.Name, time.Minute)
+
+		paused, err := e2e.GetPlan(plan.Name, metav1.GetOptions{})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(complete.GetReason(paused)).To(Equal("Paused"), "a paused Plan should say so")
+		Expect(paused.Status.Applying).To(BeEmpty())
+		Expect(planJobs(plan)).To(HaveLen(1), "a paused Plan should not start another node")
+		expectUntouched(plan, first.Labels[upgradeapi.LabelNode])
+		Expect(resolved.GetMessage(paused)).To(Equal("Version r2 waits until the round for version r1 is complete"))
+		held, err := planEvents(plan, "Held")()
+		Expect(err).ToNot(HaveOccurred())
+		Expect(held).To(HaveLen(1), "the Plan should say once that it is holding r2")
+		Expect(held[0].Count).To(BeNumerically("<=", 1))
+
+		By(fmt.Sprintf("releasing r3 and taking the pause off at %s: the round for r1 finishes, then there is one round, for r3", stamp(time.Now())))
+		release("r3")
+		annotate(plan, upgradeplan.AnnotationPause, "")
+		finishUntilCompleteOn(plan, "r3", 10*time.Minute)
+		Expect(completedRounds(plan)).To(Equal([]string{"r1", "r3"}), "r2 was superseded and should never have been rolled out")
+		// a sanity bound only: every answer in this spec changes the Plan, so it does not prove the throttle
+		Expect(channelRequests.Load()).To(BeNumerically("<=", int64(time.Since(created)/channelPoll)+2), "the channel should be asked once per polling interval")
+	})
+
+	It("gives up the rest of a round when a person abandons it", Label("rounds"), func() {
+		pollChannelOften()
+		channel, release := newChannel("r1")
+		By(fmt.Sprintf("creating a Plan at %s that follows a channel, whose pods run until they are told to finish", stamp(time.Now())))
+		plan := createPlan(newChannelPlan("rounds-abandoned-", channel))
+		first := waitForJobs(plan, 1, time.Minute, "no Job was created")[0]
+
+		By(fmt.Sprintf("releasing r2 at %s, abandoning the round for r1 and finishing the node in progress", stamp(time.Now())))
+		release("r2")
+		annotate(plan, upgradeplan.AnnotationAbandonRound, "r1")
+		finish(plan, first)
+		waitForJobComplete(plan, first.Name, time.Minute)
+		expectUpgraded(plan, first.Labels[upgradeapi.LabelNode])
+		Eventually(latestVersion(plan)).WithTimeout(3*time.Minute).WithPolling(2*time.Second).
+			Should(Equal("r2"), "r2 should be adopted although the round for r1 is not complete")
+		Expect(planEvents(plan, "Abandoned")()).ToNot(BeEmpty(), "the Plan should say that the round was abandoned")
+
+		By("the round for r2 covers every node; the mark for r1 no longer means anything")
+		finishUntilCompleteOn(plan, "r2", 8*time.Minute)
+		Expect(completedRounds(plan)).To(Equal([]string{"r2"}))
+		started, err := planEvents(plan, "SyncJob")()
+		Expect(err).ToNot(HaveOccurred())
+		var onR1 []string
+		for _, event := range started {
+			if strings.Contains(event.Message, "version r1 ") {
+				onR1 = append(onR1, event.Message)
+			}
+		}
+		Expect(onR1).To(HaveLen(1), "no other node should have been started on r1")
+	})
+
+	It("keeps a newer channel version waiting for a person when a node has failed", Label("rounds"), func() {
+		pollChannelOften()
+		channel, release := newChannel("r1")
+		By(fmt.Sprintf("creating a Plan at %s that follows a channel, whose first Job fails on its deadline", stamp(time.Now())))
+		spec := newChannelPlan("rounds-failed-", channel)
+		spec.Spec.JobActiveDeadlineSecs = ptr.To(int64(15))
+		plan := createPlan(spec)
+		first := waitForJobs(plan, 1, time.Minute, "no Job was created")[0]
+		Eventually(e2e.GetPlan).WithArguments(plan.Name, metav1.GetOptions{}).WithTimeout(2*time.Minute).WithPolling(2*time.Second).
+			Should(WithTransform(complete.GetReason, Equal("JobFailed")), "Job %s should fail on its deadline", first.Name)
+
+		By(fmt.Sprintf("making the channel answer with something that is not a version at %s", stamp(time.Now())))
+		release("r2-")
+		Eventually(planEvents(plan, "ResolveFailed")).WithTimeout(channelPoll + 30*time.Second).WithPolling(2 * time.Second).
+			Should(ContainElement(HaveField("Message", ContainSubstring("Ignoring what Spec.Channel resolved to"))))
+		Expect(latestVersion(plan)()).To(Equal("r1"))
+
+		By(fmt.Sprintf("releasing r2 at %s: unlike a version set by hand, it does not get the failed node going", stamp(time.Now())))
+		release("r2")
+		Consistently(latestVersion(plan)).WithTimeout(channelPoll+30*time.Second).WithPolling(2*time.Second).
+			Should(Equal("r1"), "a channel version should wait while a node has failed")
+		failed, err := e2e.GetPlan(plan.Name, metav1.GetOptions{})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(resolved.GetMessage(failed)).To(Equal("Version r2 waits until the round for version r1 is complete"))
+
+		By(fmt.Sprintf("abandoning the round at %s, which a person does after looking at the node", stamp(time.Now())))
+		updatePlan(plan, func(p *upgradeapiv1.Plan) {
+			p.Annotations = map[string]string{upgradeplan.AnnotationAbandonRound: "r1"}
+			p.Spec.JobActiveDeadlineSecs = ptr.To(int64(600))
+		})
+		Eventually(latestVersion(plan)).WithTimeout(3*time.Minute).WithPolling(2*time.Second).
+			Should(Equal("r2"), "r2 should be adopted once the round is abandoned")
+		finishUntilCompleteOn(plan, "r2", 8*time.Minute)
+		Expect(completedRounds(plan)).To(Equal([]string{"r2"}))
 	})
 
 	It("rolls through every node without waiting when no window is set", Label("no-window"), func() {

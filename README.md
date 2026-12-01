@@ -2,25 +2,105 @@
 
 ## GlueOps fork
 
-This is [rancher/system-upgrade-controller](https://github.com/rancher/system-upgrade-controller) with two
-changes:
+This is [rancher/system-upgrade-controller](https://github.com/rancher/system-upgrade-controller) with
+changes to when a Plan starts nodes and when it takes a new version. The Plan CRD and the manifests are
+upstream's, so existing Plans need no changes.
 
-- A Plan's `spec.window` gates every node, not only the first. Upstream keeps starting nodes after the
-  window has closed once a rollout has begun inside it. Here a node that is already being upgraded
-  finishes, the remaining nodes wait for the next window, and the Plan reports `Waiting` until then.
-- A Plan does not change version while a node is being upgraded. Upstream adopts a new version (or a
-  changed Secret) at once and queues a second upgrade of that node behind the running one. Here the
-  change waits at least until the node is done; with `concurrency` above 1, usually until the round is.
-  A Plan with a `spec.version` says so with a `Held` event and in its `LatestResolved` condition. To
-  let a change through sooner, delete the node's Job.
+### What is different
 
-The image is `ghcr.io/glueops/system-upgrade-controller:<upstream tag>-glueops.<N>`, for example
-`ghcr.io/glueops/system-upgrade-controller:v0.21.1-glueops.1`. It is public, so no pull secret is needed.
-Every commit pushed to a branch also gets an untested `sha-<commit>` image for trying it out, deleted after 5 days.
+| | Upstream v0.21.1 | This fork |
+|---|---|---|
+| **Window** (`spec.window`) | Checked only before the first node. Once a rollout has begun, nodes keep starting after the window closes. | Checked before every node. A node that is being upgraded finishes; the rest wait for the next window and the Plan reports `Waiting`. |
+| **New version or Secret while a node is being upgraded** | Adopted at once. A second upgrade of that node is queued behind the running one. | Waits at least until that node is done. |
+| **Newer version from a `spec.channel`, mid-round** | Adopted the next time the channel is asked. | Waits until the Plan is `Complete`, however many windows that takes. A failed Job does not release it. Of several released meanwhile, only the newest gets a round. |
+| **Stopping by hand** | No equivalent. | `pause` and `abandon-round` annotations on the Plan. |
+| **Channel that never answers** | No timeout: the Plan stops. | 30 second timeout, then a retry. |
+| **How often the channel is asked** | On every sync once the polling interval has passed. | Once per polling interval (15 minutes). |
+| **Channel answer that is not a version** | Rolled out as a version: `releases` for a repository without releases, `latest` for a renamed one. | Refused with a `ResolveFailed` event. The Plan keeps the version it has. |
 
-A Helm chart is published with each release; see
-[charts/glueops-system-upgrade-controller](charts/glueops-system-upgrade-controller/README.md). Any chart under
-`charts/system-upgrade-controller` is Rancher's and is not what this fork ships. No GitHub Release is published. Everything else is in [AGENTS.md](AGENTS.md).
+The round rule applies to Plans with a `spec.channel`. A `spec.version` or Secret changed by hand is
+only held while a node is being upgraded.
+
+GlueOps' OS patching runs on these rules: its runbook is
+[OS-PATCHING.md](charts/glueops-system-upgrade-controller/OS-PATCHING.md).
+
+### Pause a Plan or abandon a round
+
+With both, a node that is being upgraded finishes first.
+
+```sh
+# stop starting nodes, and start again
+kubectl -n <namespace> annotate plan <plan> glueops.upgrade.cattle.io/pause=true
+kubectl -n <namespace> annotate plan <plan> glueops.upgrade.cattle.io/pause-
+# drop the rest of this round and move on to the channel's newest version
+kubectl -n <namespace> annotate plan <plan> --overwrite glueops.upgrade.cattle.io/abandon-round="$(
+  kubectl -n <namespace> get plan <plan> -o jsonpath='{.status.latestVersion}')"
+```
+
+- `pause` works with any value but `false`.
+- `abandon-round` names the version it abandons, so it applies to that round only and can stay on the
+  Plan. A value that is not the Plan's `status.latestVersion` does nothing.
+- If the Plan is managed from Git, put the annotation there.
+- `kubectl -n <namespace> get plan <plan> -o jsonpath='{.status.conditions}'` shows `Paused` or
+  `Abandoned` once no node is in progress.
+
+### When a Job fails
+
+On a Plan with a `spec.channel`, a newer version waits for a person.
+
+| To | Do |
+|---|---|
+| Retry the node on the same version | Delete the failed Job and restart the controller. |
+| Move on to the channel's newest version | Set `abandon-round` and delete the failed Job. |
+
+A failed Job that is left alone is removed after its time to live, and things then move on by
+themselves: the node is retried at the next change to the Plan, or, on a paused Plan with no other node
+done, the newer version is adopted. While a Plan is paused or abandoned, a node whose Job failed is left
+alone, also when the Job is deleted.
+
+### Good to know
+
+- **Timing.** The channel is asked every 15 minutes while it can be reached, so a release, or
+  abandoning a round, takes effect up to 15 minutes later.
+- **A fix before the window.** A release replaces an earlier one that no node has started on, so a fix
+  published at least 15 minutes before the window opens is what the nodes get.
+- **Do not delete a release to stop a round.** Clusters that adopted it carry on, and the release
+  before it then gets a round. Stop with `pause`; move on with a newer release.
+- **What is waiting.** A held version shows as a `Held` event and in the Plan's `LatestResolved`
+  condition. For a channel it shows only between nodes: while a node is being upgraded the channel is
+  not asked.
+- **`ResolveFailed`: "Ignoring what Spec.Channel resolved to".** The channel did not answer with a
+  version, for example because the repository has no release yet or was renamed. Fix the channel URL or
+  publish a release.
+
+### Limits
+
+- The hold and the round rule are always on; there is no setting for either.
+- A `spec.version` or Secret changed by hand is adopted between nodes, and nodes already done are then
+  upgraded again. With `concurrency` above 1 there is rarely such a gap, so the change usually waits
+  until the round is done.
+- A Job that neither finishes nor fails holds the Plan's version until its deadline, or for ever
+  without one. Deleting the Job lets a `spec.version` or Secret change through within a minute, but it
+  kills the Job's pod, whatever it is doing on the node.
+- The hold does not protect a running Job from other changes: editing other Plan fields, disabling or
+  relabelling its node, deleting the Plan, or restarting the controller with changed settings.
+- An abandoned round with no newer version in the channel stays stopped until one appears or the
+  annotation is removed.
+- Nothing alerts on a Plan that stays paused, abandoned or not `Complete`: the controller has no
+  metrics.
+
+### Image and chart
+
+| | |
+|---|---|
+| Image | `ghcr.io/glueops/system-upgrade-controller:<upstream tag>-glueops.<N>`. Public: no pull secret needed. |
+| Helm chart | `oci://ghcr.io/glueops/system-upgrade-controller/system-upgrade-controller`, version `<upstream tag without its v>-glueops.<N>`. Installs the image of the same release. See [the chart's README](charts/glueops-system-upgrade-controller/README.md). |
+| Test builds | Every commit pushed to a branch gets an untested image `sha-<commit>` and chart `0.0.0-sha-<commit>`. Both are deleted after 5 days. |
+| Not published | A GitHub Release, a `latest` tag. |
+
+Releases are the [`-glueops.<N>` tags](https://github.com/GlueOps/system-upgrade-controller/tags). Any
+chart under `charts/system-upgrade-controller` is Rancher's and is not what this fork ships. Building,
+testing and releasing are in [AGENTS.md](AGENTS.md).
 
 ## Introduction
 
