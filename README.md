@@ -14,7 +14,7 @@ changes:
   A Plan with a `spec.version` says so with a `Held` event and in its `LatestResolved` condition. To
   let a change through sooner, delete the node's Job.
 - A Plan that follows a `spec.channel` finishes its round before it takes a newer version from the
-  channel, and waits for a person if a Job failed. Two annotations control it; with both, a node that
+  channel; if a Job failed, the newer version waits for a person. Two annotations control it; with both, a node that
   is being upgraded finishes first:
 
   ```sh
@@ -26,9 +26,20 @@ changes:
     kubectl -n <namespace> get plan <plan> -o jsonpath='{.status.latestVersion}')"
   ```
 
-  `kubectl get plan <plan> -o jsonpath='{.status.conditions}'` shows `Paused` or `Abandoned` once no
-  node is in progress, and what version is waiting. If the Plan is managed from Git, put the
-  annotation there. Do not delete a release to stop a round: the one before it then gets a round.
+  `kubectl -n <namespace> get plan <plan> -o jsonpath='{.status.conditions}'` shows `Paused` or
+  `Abandoned` once no node is in progress. It shows a version that is waiting only between nodes: while
+  a node is being upgraded the channel is not asked. Things to know:
+
+  - The channel is asked every 15 minutes, so a release, or abandoning a round, takes effect up to 15
+    minutes later. A release replaces an earlier one that no node has started on, so a fix published
+    at least 15 minutes before the window opens is what the nodes get.
+  - While a Plan is paused or abandoned, a node whose Job failed is left alone, also when the Job is
+    deleted.
+  - A `ResolveFailed` event saying "Ignoring what Spec.Channel resolved to" means the channel did not
+    answer with a version, for example because the repository has no release yet or was renamed. The
+    Plan keeps the version it has; fix the channel URL or publish a release.
+  - If the Plan is managed from Git, put the annotation there.
+  - Do not delete a release to stop a round: the one before it then gets a round.
 
 The image is `ghcr.io/glueops/system-upgrade-controller:<upstream tag>-glueops.<N>`, for example
 `ghcr.io/glueops/system-upgrade-controller:v0.21.1-glueops.1`. It is public, so no pull secret is needed.

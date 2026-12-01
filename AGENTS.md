@@ -8,8 +8,7 @@ behaviour patches:
 1. **Window gate.** A Plan's `spec.window` is a per-node start gate. Upstream checks the window only
    while no node is applying, so a rollout that starts inside the window keeps starting nodes after it
    closes. Here no node starts outside the window; a node already in `status.applying` finishes,
-   including Job retries. Introduced in commit
-   [`631cbd7785b2130115a39f8e77b7b0b886107f2c`](https://github.com/GlueOps/system-upgrade-controller/commit/631cbd7785b2130115a39f8e77b7b0b886107f2c).
+   including Job retries.
 2. **Version hold.** While a node is being upgraded, the Plan keeps its version and hash: a new
    `spec.version`, channel version or Secret is adopted only once no node in `status.applying` has a Job
    for the Plan's current hash that has not failed. Upstream adopts it at once and queues a second Job
@@ -21,9 +20,9 @@ behaviour patches:
    the Job: the Plan is re-checked every minute while it holds. The Plan shows a hold it can tell
    without asking a channel as a `Held` event and in the message of its `LatestResolved` condition.
 3. **Rounds.** A Plan that follows a `spec.channel` stays on one version for a whole round. Once a
-   node has started on a version, a newer one from the channel is adopted only when the Plan is
-   `Complete`, however many windows that takes; a failed Job does not release it, so a failed node
-   waits for a person. A version no node has started on is simply replaced by a newer one. Upstream
+   node has started on a version (it carries the hash, or a Job exists for it), a newer one from the channel is adopted only when the Plan is
+   `Complete`, however many windows that takes; a failed Job does not release it, so the newer
+   version waits for a person. A version no node has started on is simply replaced by a newer one. Upstream
    adopts whatever the channel says the next time it asks. The Plan says what it holds with a `Held`
    event and in the `LatestResolved` message. A `spec.version` or Secret changed by hand is not held
    by this, only by the version hold. Two Plan annotations give a person control; with either, a
@@ -39,7 +38,8 @@ behaviour patches:
    upstream has none. The channel is asked once per polling interval (kept in memory); upstream
    asks on every sync once the interval has passed. An answer that is not a version is refused with a `ResolveFailed`
    event: one that cannot be a label value, or that is a part of the channel URL, which is what
-   upstream makes of a renamed repository (`latest`) or one without releases (`releases`).
+   upstream makes of a renamed repository (`latest`) or one without releases (`releases`). A captive portal or proxy that redirects to some
+   other one-word path is not caught.
 
 `git diff "$(sed -n 's/^UPSTREAM_TAG := //p' GNUmakefile)" main` shows everything the fork changes today.
 
@@ -64,9 +64,10 @@ Two things are published, both by release tag `<upstream tag>-glueops.<N>`:
   as a side effect. The Plans hash the Secret built from them, so one changed byte starts a patch round
   on every node of every cluster that upgrades to the chart. A deliberate change updates `SHA256SUMS` in
   the same commit and is called out in the PR.
-- No behaviour change other than the patches listed under "What this is". Each makes its decision in a pure
-  function in its own file, called from a few lines of `handle_upgrade.go`, with unit tests, an e2e worker, and a
-  regression worker proving the e2e case fails on unmodified upstream. A new one needs the owner's
+- No behaviour change other than the patches listed under "What this is". Each makes its decisions in pure
+  functions with unit tests under `pkg/upgrade/plan/`, keeps its controller code in a file of its own
+  under `pkg/upgrade/`, is called from as few lines of `handle_upgrade.go` as it takes, and has an e2e
+  worker and a regression worker proving the e2e case fails on unmodified upstream. A new one needs the owner's
   decision. No CRD, API or manifest schema change: fork-only configuration, if ever needed, is a
   controller setting or a Plan annotation whose key contains `cattle.io/` (others are copied to Jobs).
 - No PRs or issues against rancher/system-upgrade-controller. Push only to GlueOps/system-upgrade-controller.
@@ -92,8 +93,8 @@ Two things are published, both by release tag `<upstream tag>-glueops.<N>`:
 |---|---|
 | `pkg/upgrade/plan/window.go`, `window_test.go` | the window gate as a pure function, and its table-driven unit tests |
 | `pkg/upgrade/plan/hold.go`, `hold_test.go`, `pkg/upgrade/hold.go` | the version hold: which nodes are in progress (pure, unit tested), and the controller method that lists the Plan's Jobs and reports what is held |
-| `pkg/upgrade/plan/round.go`, `round_test.go` | the round rules and the two annotations (pure, unit tested); `holdRound` in `pkg/upgrade/hold.go` reports what is held |
-| `pkg/upgrade/handle_upgrade.go` | the only upstream Go file edited: calls the hold before resolving a version, the round rule and timeout where a channel version is resolved, and the gate after node selection |
+| `pkg/upgrade/plan/round.go`, `round_test.go`, `pkg/upgrade/round.go` | the round rules, the check on what a channel answers and the two annotations (pure, unit tested), and the controller methods: asking the channel once per interval with a timeout, reporting what is held, stopping a Plan |
+| `pkg/upgrade/handle_upgrade.go` | the only upstream Go file edited: calls the hold before resolving a version, the channel wait, request and round rule where a channel version is resolved, and the stop and the gate after node selection |
 | `e2e/suite/plan_window_test.go` | the fork's e2e cases, one Ginkgo label per worker |
 | `GNUmakefile` | fork targets; includes upstream's `Makefile`, which is not edited. Holds `UPSTREAM_TAG` |
 | `scripts/e2e-k3d` | the e2e runner: one k3d cluster per worker. Holds the k3d and K3s pins |
@@ -293,7 +294,8 @@ Resync report checklist:
   pause annotation; move on with a newer release.
 - A stopped Plan (paused or abandoned) keeps only nodes that are in progress. A node whose Job failed
   or is gone is not retried while it is stopped, and is selected like any other node afterwards.
-- A failed node waits for a person only while its failed Job exists. Once the Job's time to live has
+- After a failed Job a newer channel version waits for a person, but the node itself is left alone
+  only while its failed Job exists. Once the Job's time to live has
   removed it, any write to the Plan, including the note that a release is being held, recreates the
   Job for the current version, as upstream does for any Plan change.
 - Nothing alerts on a Plan that is paused, abandoned or otherwise not `Complete` for a long time: the

@@ -58,9 +58,7 @@ func (ctl *Controller) handlePlans(ctx context.Context) error {
 			}
 			validated.SetError(obj, "PlanIsValid", nil)
 
-			// A new version would make the Job handler delete a Job that is in the middle of upgrading
-			// a node, and a changed Secret would queue a second Job behind it. So while a node is in
-			// progress nothing is resolved or digested: the Plan keeps the version and hash it has.
+			// While a node is in progress the Plan keeps the version and hash it has.
 			if held, err := ctl.holdLatest(obj, jobs.Cache(), nodes.Cache(), secretsCache); held || err != nil {
 				// deleting a Job does not sync its Plan, so look again: that is how a hold is let go by hand
 				plans.EnqueueAfter(obj.Namespace, obj.Name, time.Minute)
@@ -102,15 +100,11 @@ func (ctl *Controller) handlePlans(ctx context.Context) error {
 				}
 			}
 			// no static version, poll the channel to get latest version
-			// Upstream asks again on every sync once the interval has passed; this makes it once an interval.
 			if wait := ctl.channelWait(obj); wait > 0 {
 				plans.EnqueueAfter(obj.Namespace, obj.Name, wait)
 				return status, nil
 			}
-			// upstream sets no timeout, and a channel that never answers would stop the Plan for good
-			channelCtx, cancel := context.WithTimeout(ctx, channelTimeout)
-			latest, err := upgradeplan.ResolveChannel(channelCtx, obj.Spec.Channel, obj.Status.LatestVersion, ctl.clusterID)
-			cancel()
+			latest, err := ctl.resolveChannel(ctx, obj)
 			if err != nil {
 				if !resolved.IsFalse(obj) {
 					recorder.Eventf(obj, corev1.EventTypeWarning, "ResolveFailed", "Failed to resolve latest version from Spec.Channel: %v", err)
@@ -119,7 +113,7 @@ func (ctl *Controller) handlePlans(ctx context.Context) error {
 			}
 			latest = upgradeplan.MungeVersion(latest)
 			// A round stays on one version: a new one from the channel waits for the round to complete.
-			if held, err := ctl.holdRound(obj, latest, nodes.Cache()); held || err != nil {
+			if held, err := ctl.holdRound(obj, latest, jobs.Cache(), nodes.Cache()); held || err != nil {
 				if err != nil {
 					return status, err
 				}
@@ -163,14 +157,14 @@ func (ctl *Controller) handlePlans(ctx context.Context) error {
 			// Spec.Window is a per-node start gate: outside the window only nodes that are already
 			// in Status.Applying keep their Jobs, so they can finish (or retry), and no new node is started.
 			selectedCount := len(concurrentNodes)
-			// A person can stop a Plan from starting nodes, in the same way: see upgradeplan.Stopped.
-			stopped, applying, err := ctl.stopped(obj, jobs.Cache(), nodes.Cache())
+			// A person can stop a Plan from starting nodes, in the same way: see upgradeplan.StopReason.
+			stopReason, applying, err := ctl.stopped(obj, jobs.Cache(), nodes.Cache())
 			if err != nil {
 				return objects, status, err
 			}
-			concurrentNodes, decision := upgradeplan.FilterNodesForWindow(obj.Spec.Window, stopped != "", applying, concurrentNodes, time.Now())
-			if decision == upgradeplan.WindowWait && stopped != "" {
-				ctl.stopPlan(obj, stopped)
+			concurrentNodes, decision := upgradeplan.FilterNodesForWindow(obj.Spec.Window, stopReason != "", applying, concurrentNodes, time.Now())
+			if decision == upgradeplan.WindowWait && stopReason != "" {
+				ctl.stopPlan(obj, stopReason)
 				return nil, obj.Status, nil
 			}
 			if decision == upgradeplan.WindowWait {

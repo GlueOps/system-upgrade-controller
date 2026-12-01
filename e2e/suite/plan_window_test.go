@@ -524,7 +524,9 @@ var _ = Describe("Plan Window", Label("window"), func() {
 	})
 
 	// A channel whose latest version the spec can change, answering like a "latest release" link does.
+	var channelRequests atomic.Int64
 	newChannel := func(version string) (string, func(string)) {
+		channelRequests.Store(0)
 		var latest atomic.Value
 		latest.Store(version)
 		hostname, err := os.Hostname()
@@ -532,6 +534,7 @@ var _ = Describe("Plan Window", Label("window"), func() {
 		listener, err := net.Listen("tcp", net.JoinHostPort(hostname, "0"))
 		Expect(err).ToNot(HaveOccurred())
 		server := &httptest.Server{Listener: listener, Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			channelRequests.Add(1)
 			w.Header().Set("Location", "/releases/tag/"+latest.Load().(string))
 			w.WriteHeader(http.StatusFound)
 		})}}
@@ -607,7 +610,8 @@ var _ = Describe("Plan Window", Label("window"), func() {
 	It("keeps a round on one version when the channel moves on", Label("rounds", "round-held"), func() {
 		pollChannelOften()
 		channel, release := newChannel("r1")
-		By(fmt.Sprintf("creating a Plan at %s that follows a channel, whose pods run until they are told to finish", stamp(time.Now())))
+		created := time.Now()
+		By(fmt.Sprintf("creating a Plan at %s that follows a channel, whose pods run until they are told to finish", stamp(created)))
 		plan := createPlan(newChannelPlan("rounds-", channel))
 		Expect(plan.Status.LatestVersion).To(Equal("r1"))
 		first := waitForJobs(plan, 1, time.Minute, "no Job was created")[0]
@@ -637,6 +641,8 @@ var _ = Describe("Plan Window", Label("window"), func() {
 		annotate(plan, upgradeplan.AnnotationPause, "")
 		finishUntilCompleteOn(plan, "r3", 10*time.Minute)
 		Expect(completedRounds(plan)).To(Equal([]string{"r1", "r3"}), "r2 was superseded and should never have been rolled out")
+		// upstream asks on every sync once the interval has passed, which here would be dozens of times
+		Expect(channelRequests.Load()).To(BeNumerically("<=", int64(time.Since(created)/channelPoll)+2), "the channel should be asked once per polling interval")
 	})
 
 	It("gives up the rest of a round when a person abandons it", Label("rounds"), func() {
@@ -680,6 +686,12 @@ var _ = Describe("Plan Window", Label("window"), func() {
 		first := waitForJobs(plan, 1, time.Minute, "no Job was created")[0]
 		Eventually(e2e.GetPlan).WithArguments(plan.Name, metav1.GetOptions{}).WithTimeout(2*time.Minute).WithPolling(2*time.Second).
 			Should(WithTransform(complete.GetReason, Equal("JobFailed")), "Job %s should fail on its deadline", first.Name)
+
+		By(fmt.Sprintf("making the channel answer with something that is not a version at %s", stamp(time.Now())))
+		release("r2-")
+		Eventually(planEvents(plan, "ResolveFailed")).WithTimeout(channelPoll + 30*time.Second).WithPolling(2 * time.Second).
+			Should(ContainElement(HaveField("Message", ContainSubstring("Ignoring what Spec.Channel resolved to"))))
+		Expect(latestVersion(plan)()).To(Equal("r1"))
 
 		By(fmt.Sprintf("releasing r2 at %s: unlike a version set by hand, it does not get the failed node going", stamp(time.Now())))
 		release("r2")

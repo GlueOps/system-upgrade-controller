@@ -25,10 +25,10 @@ func abandonsRound(plan *upgradeapiv1.Plan) bool {
 	return plan.Status.LatestVersion != "" && plan.Annotations[AnnotationAbandonRound] == plan.Status.LatestVersion
 }
 
-// Stopped says why the Plan may not start nodes, as a reason for its Complete condition: "Paused",
+// StopReason says why the Plan may not start nodes, as a reason for its Complete condition: "Paused",
 // "Abandoned", or "" when it may. A round is only abandoned once nothing more is started for it:
 // otherwise the next node would start before the channel is asked for a newer version.
-func Stopped(plan *upgradeapiv1.Plan) string {
+func StopReason(plan *upgradeapiv1.Plan) string {
 	pause, paused := plan.Annotations[AnnotationPause]
 	switch {
 	case paused && pause != "false":
@@ -43,10 +43,10 @@ func Stopped(plan *upgradeapiv1.Plan) string {
 // AdoptChannelVersion reports whether a version resolved from the Plan's channel may replace the
 // one the Plan has. A round stays on one version: once a node has started on it, a new one waits
 // until every node is done, however long that takes and whatever happened to a node, unless a
-// person abandons the round. nodesDone is the number of nodes that carry the Plan's current hash.
-// A version set by hand in the spec is not subject to this.
-func AdoptChannelVersion(plan *upgradeapiv1.Plan, latest string, roundComplete bool, nodesDone int) bool {
-	roundStarted := len(plan.Status.Applying) > 0 || nodesDone > 0
+// person abandons the round. started counts the nodes that carry the Plan's current hash and the
+// Jobs made for it. A version set by hand in the spec is not subject to this.
+func AdoptChannelVersion(plan *upgradeapiv1.Plan, latest string, roundComplete bool, started int) bool {
+	roundStarted := len(plan.Status.Applying) > 0 || started > 0
 	return plan.Status.LatestVersion == "" || plan.Status.LatestVersion == latest || roundComplete || !roundStarted || abandonsRound(plan)
 }
 
@@ -57,7 +57,7 @@ func AdoptChannelVersion(plan *upgradeapiv1.Plan, latest string, roundComplete b
 // release again. The version also becomes a label on Jobs, which must be able to hold it.
 func CheckChannelVersion(channel, version string) error {
 	if problems := validation.IsValidLabelValue(version); version == "" || len(problems) > 0 {
-		return fmt.Errorf("%q cannot be a label value", version)
+		return fmt.Errorf("%.80q cannot be a label value", version)
 	}
 	if parsed, err := url.Parse(channel); err == nil && slices.Contains(strings.Split(parsed.Path, "/"), version) {
 		return fmt.Errorf("%q is part of the channel URL, not a version", version)
