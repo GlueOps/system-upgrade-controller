@@ -2,10 +2,17 @@
 
 ## GlueOps fork
 
-This is [rancher/system-upgrade-controller](https://github.com/rancher/system-upgrade-controller) with one
-change: a Plan's `spec.window` gates every node, not only the first. Upstream keeps starting nodes after
-the window has closed once a rollout has begun inside it. Here a node that is already being upgraded
-finishes, the remaining nodes wait for the next window, and the Plan reports `Waiting` until then.
+This is [rancher/system-upgrade-controller](https://github.com/rancher/system-upgrade-controller) with two
+changes:
+
+- A Plan's `spec.window` gates every node, not only the first. Upstream keeps starting nodes after the
+  window has closed once a rollout has begun inside it. Here a node that is already being upgraded
+  finishes, the remaining nodes wait for the next window, and the Plan reports `Waiting` until then.
+- A Plan does not change version while a node is being upgraded. Upstream adopts a new version (or a
+  changed Secret) at once and queues a second upgrade of that node behind the running one. Here the
+  change waits at least until the node is done; with `concurrency` above 1, usually until the round is.
+  A Plan with a `spec.version` says so with a `Held` event and in its `LatestResolved` condition. To
+  let a change through sooner, delete the node's Job.
 
 The image is `ghcr.io/glueops/system-upgrade-controller:<upstream tag>-glueops.<N>`, for example
 `ghcr.io/glueops/system-upgrade-controller:v0.21.1-glueops.1`. It is public, so no pull secret is needed.

@@ -22,7 +22,6 @@ CLUSTER_IMAGES="library/alpine:3.18 ${KUBECTL_IMAGE} rancher/mirrored-pause:3.6 
 : "${FORK_IMAGE:?run this through make (make e2e-k3d)}"
 : "${ARCH:?run this through make (make e2e-k3d)}"
 UPSTREAM_IMAGE="rancher/system-upgrade-controller:${UPSTREAM_TAG}"
-REGRESSION_MARKER="REGRESSION: a Job was created after the window closed"
 
 PREFIX="suc-e2e"
 RUN_LABEL="suc-e2e.run"
@@ -37,13 +36,23 @@ START=${START:-$(date +%s)}
 export RUN_ID START
 
 # worker name = cluster name suffix = Ginkgo label of the specs it runs
-WORKERS=(per-node-gate no-window held-back failure-retry start-gate upstream regression)
+WORKERS=(per-node-gate no-window version-guard held-back failure-retry start-gate upstream regression regression-guard)
 
 worker-filter() {
     case "$1" in
         upstream) echo '!window' ;;
         regression) echo 'per-node-gate' ;;
+        regression-guard) echo 'guard-running' ;;
         *) echo "$1" ;;
+    esac
+}
+
+# A regression worker runs a spec against the unmodified upstream image and passes only if the spec
+# fails on the assertion that carries this text: proof that the spec detects upstream's behaviour.
+regression-marker() {
+    case "$1" in
+        regression) echo "REGRESSION: a Job was created after the window closed" ;;
+        regression-guard) echo "REGRESSION: a new version was adopted while a Job was upgrading a node" ;;
     esac
 }
 
@@ -110,7 +119,7 @@ prepare() {
     say "images built"
 
     local image images="${K3S_IMAGE} ${CLUSTER_IMAGES}"
-    [[ " ${SELECTED[*]} " == *" regression "* ]] && images="${images} ${UPSTREAM_IMAGE}"
+    [[ " ${SELECTED[*]} " == *" regression"* ]] && images="${images} ${UPSTREAM_IMAGE}"
     for image in ${images} ${HELM_IMAGE}; do
         docker image inspect "${image}" >/dev/null 2>&1 || docker pull --quiet --platform "linux/${ARCH}" "${image}" >/dev/null \
             || die "could not pull ${image}"
@@ -170,7 +179,8 @@ worker() {
 
 run-specs() {
     local name=$1 image=${CONTROLLER_IMAGE}
-    [ "${name}" = regression ] && image=${UPSTREAM_IMAGE}
+    local marker; marker=$(regression-marker "${name}")
+    [ -n "${marker}" ] && image=${UPSTREAM_IMAGE}
 
     # upstream's specs expect one Job per Plan, so they get upstream's own e2e topology: a single agent
     local agents=3
@@ -226,13 +236,13 @@ run-specs() {
         --provider=local --delete-namespace-on-failure=false >"${DIR}/test.log" 2>&1 || rc=$?
 
     collect
-    if [ "${name}" = regression ]; then
+    if [ -n "${marker}" ]; then
         if [ ${rc} -eq 0 ]; then
-            result FAIL "the per-node gate spec passed against ${image}; it does not detect the bug"
-        elif grep -qF "${REGRESSION_MARKER}" "${DIR}/test.log"; then
-            result PASS "failed against ${image} as expected: a Job was created after the window closed"
+            result FAIL "the spec passed against ${image}; it does not detect upstream's behaviour"
+        elif grep -qF "${marker}" "${DIR}/test.log"; then
+            result PASS "failed against ${image} as expected: ${marker#REGRESSION: }"
         else
-            result ERROR "failed against ${image}, but not on the per-node gate assertion; no conclusion"
+            result ERROR "failed against ${image}, but not on the expected assertion; no conclusion"
         fi
     elif [ ${rc} -eq 0 ]; then
         result PASS "$(grep -aE '^Ran [0-9]+ of [0-9]+ Specs' "${DIR}/test.log" | tail -n 1)"
@@ -301,7 +311,7 @@ pool() {
             wait "${PIDS[$name]}" || true
             ELAPSED[$name]=$(($(date +%s) - STARTED[$name]))
             running=$((running - 1))
-            say "$(printf '%-14s %-5s %s' "${name}" "$(cat "${OUT}/${name}/result")" "$(cat "${OUT}/${name}/detail")")"
+            say "$(printf '%-16s %-5s %s' "${name}" "$(cat "${OUT}/${name}/result")" "$(cat "${OUT}/${name}/detail")")"
         done
         while [ ${#queue[@]} -gt 0 ] && [ ${running} -lt "${PARALLEL}" ]; do
             name=${queue[0]}
@@ -311,13 +321,13 @@ pool() {
             PIDS[$name]=$!
             STARTED[$name]=$(date +%s)
             running=$((running + 1))
-            say "$(printf '%-14s started on cluster %s' "${name}" "$(cluster-name "${name}")")"
+            say "$(printf '%-16s started on cluster %s' "${name}" "$(cluster-name "${name}")")"
         done
         if [ $(($(date +%s) - last)) -ge 60 ]; then
             last=$(date +%s)
             for name in "${!PIDS[@]}"; do
                 [ -z "${ELAPSED[$name]}" ] || continue
-                say "$(printf '%-14s running  %s' "${name}" "$(progress "${name}")")"
+                say "$(printf '%-16s running  %s' "${name}" "$(progress "${name}")")"
             done
         fi
         sleep 2
@@ -334,11 +344,11 @@ progress() {
 summary() {
     local name failed=()
     echo
-    printf '%-14s %-6s %-7s %s\n' WORKER RESULT TIME OUTPUT
+    printf '%-16s %-6s %-7s %s\n' WORKER RESULT TIME OUTPUT
     for name in "${SELECTED[@]}"; do
         local res
         res=$(cat "${OUT}/${name}/result")
-        printf '%-14s %-6s %-7s %s\n' "${name}" "${res}" "$((ELAPSED[$name] / 60))m$((ELAPSED[$name] % 60))s" "${OUT}/${name}/"
+        printf '%-16s %-6s %-7s %s\n' "${name}" "${res}" "$((ELAPSED[$name] / 60))m$((ELAPSED[$name] % 60))s" "${OUT}/${name}/"
         [ "${res}" = PASS ] || failed+=("${name}")
     done
     local t=$(($(date +%s) - START))
