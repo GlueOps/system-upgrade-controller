@@ -11,9 +11,9 @@ global:
 systemUpgradeController:
   image:
     repository: rancher/system-upgrade-controller
-    tag: v0.20.1
+    tag: v0.20.1@sha256:aaf4dbf640579a6abfa6390aab927ee664f06814e33c371e69df9dd451ca153a
 
 kubectl:
   image:
     repository: rancher/kuberlr-kubectl
-    tag: v9.0.5 # For compatibility and versioning, see https://github.com/rancher/kuberlr-kubectl
+    tag: v9.0.5@sha256:86b29a4041d517aa9f2fbb62e5d85faefa15a2f75238a40ca2cdfccf047972f3 # For compatibility and versioning, see https://github.com/rancher/kuberlr-kubectl
