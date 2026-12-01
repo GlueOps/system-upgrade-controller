@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Installs the k3d release that scripts/e2e-k3d is pinned to. For CI runners; run as root.
+set -euo pipefail
+
+K3D_VERSION="v5.9.0"
+K3D_SUM_amd64="06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0"
+K3D_SUM_arm64="03cde5cf23e6e8e67de5a039ecf26e5b85aca82fba3e5d13dadf904cd218a250"
+BIN_DIR="${BIN_DIR:-/usr/local/bin}"
+
+case "$(uname -m)" in
+    x86_64 | amd64) arch=amd64 sum=${K3D_SUM_amd64} ;;
+    aarch64 | arm64) arch=arm64 sum=${K3D_SUM_arm64} ;;
+    *) echo "install-k3d failed: unsupported architecture $(uname -m)" >&2; exit 1 ;;
+esac
+
+tmp=$(mktemp)
+trap 'rm -f "${tmp}"' EXIT
+curl -sSfL "https://github.com/k3d-io/k3d/releases/download/${K3D_VERSION}/k3d-linux-${arch}" -o "${tmp}"
+printf '%s  %s\n' "${sum}" "${tmp}" | sha256sum -c -
+install -m 0755 "${tmp}" "${BIN_DIR}/k3d"
+k3d version

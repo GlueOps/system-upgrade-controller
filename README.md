@@ -1,5 +1,17 @@
 # System Upgrade Controller
 
+## GlueOps fork
+
+This is [rancher/system-upgrade-controller](https://github.com/rancher/system-upgrade-controller) with one
+change: a Plan's `spec.window` gates every node, not only the first. Upstream keeps starting nodes after
+the window has closed once a rollout has begun inside it. Here a node that is already being upgraded
+finishes, the remaining nodes wait for the next window, and the Plan reports `Waiting` until then.
+
+The image is `ghcr.io/glueops/system-upgrade-controller:<upstream tag>-glueops.<N>`, for example
+`ghcr.io/glueops/system-upgrade-controller:v0.21.1-glueops.1`. It is public, so no pull secret is needed.
+Every commit pushed to a branch also gets an untested `sha-<commit>` image for trying it out.
+No chart and no GitHub Release are published. Everything else is in [AGENTS.md](AGENTS.md).
+
 ## Introduction
 
 This project aims to provide a general-purpose, Kubernetes-native upgrade controller (for nodes).

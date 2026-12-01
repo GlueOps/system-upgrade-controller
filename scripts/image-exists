@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Usage: GITHUB_TOKEN=... scripts/image-exists ghcr.io/<owner>/<name> <tag>
+# Exits 0 if the tag exists on GHCR, 1 if it does not, and 2 if that could not be
+# determined, so that a registry error is never mistaken for "not there".
+set -euo pipefail
+
+image=$1 tag=$2
+status=$(curl -sS -o /dev/null -w '%{http_code}' \
+    -H "Authorization: Bearer $(printf '%s' "${GITHUB_TOKEN}" | base64 -w0)" \
+    -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+    "https://ghcr.io/v2/${image#ghcr.io/}/manifests/${tag}") || status=curl-failed
+case "${status}" in
+    200) echo "${image}:${tag} exists"; exit 0 ;;
+    404) echo "${image}:${tag} does not exist"; exit 1 ;;
+    *) echo "could not tell whether ${image}:${tag} exists (HTTP ${status})" >&2; exit 2 ;;
+esac
