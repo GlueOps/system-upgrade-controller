@@ -108,6 +108,7 @@ Two things are published, both by release tag `<upstream tag>-glueops.<N>`:
 | `charts/glueops-system-upgrade-controller/` | the fork's chart. `crds/` holds the generated CRD plus one Argo CD annotation, written by `scripts/chart crd` |
 | `charts/glueops-system-upgrade-controller/files/os-patch/` | GlueKube OS patching: the scripts for the `os-patch-scripts` Secret (checksums in `SHA256SUMS`) and the alerts |
 | `charts/glueops-system-upgrade-controller/examples/os-patch-values.yaml` | the values GlueOps deploys with; `os-patch-rendered.yaml` beside it records what they render, and CI fails if that changes (`scripts/chart rendered` rewrites it) |
+| `charts/glueops-system-upgrade-controller/OS-PATCHING.md`, `examples/os-patch-plans.yaml` | the OS patching runbook (the alerts link to it) and the two example Plans. Keep both in step with the README's fork section |
 | `scripts/chart` | checks, packages, pushes and pulls the chart. Holds the helm pin |
 | `.github/workflows/test.yml`, `image.yml`, `dev-image.yml`, `cleanup.yml` | the only workflows; upstream's are deleted |
 
@@ -338,7 +339,9 @@ Resync report checklist:
   to namespace `glueops-core-system-upgrade-controller`. The scripts were taken unchanged from
   GlueOps/old-system-upgrade-controller at `a6a938f`, which is what was deployed, so moving a cluster to
   the chart starts no round. `window.sh` is redundant with the patched controller but stays until it is
-  removed on purpose. The runbook the alerts point to and the example Plans are still in that repo.
+  removed on purpose. The runbook the alerts point to
+  (`OS-PATCHING.md`) and the example Plans (`examples/os-patch-plans.yaml`) are in the chart's
+  directory; the Plans follow a release channel and are not installed by the chart.
 - Test builds (`sha-*` images, `0.0.0-sha-*` charts) are deleted after 5 days by `cleanup.yml`, using
   dataaxiom/ghcr-cleanup-action pinned by commit. Do not widen its tag patterns: releases must never match.
 - Every pushed branch commit also gets an untested chart, version `0.0.0-sha-<full commit>`, which
