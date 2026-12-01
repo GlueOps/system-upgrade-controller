@@ -63,3 +63,22 @@ COPY --from=controller-build /dist/system-upgrade-controller /bin/system-upgrade
 COPY --from=zoneinfo /usr/share/zoneinfo /usr/share/zoneinfo
 USER 65534:65534
 ENTRYPOINT ["/bin/system-upgrade-controller"]
+
+# --- GlueOps fork: unit tests and lint in containers (make fork-check). Keep this block last. ---
+FROM build-base AS unit-test
+RUN --mount=type=cache,target=/root/.cache/go/modcache \
+    --mount=type=cache,target=/root/.cache/go/cache \
+    go test -cover -tags=test ./pkg/...
+
+FROM ${GOLANG} AS golangci-lint
+ARG GOLANGCI_LINT_VERSION
+ENV GOBIN=/bin
+RUN go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${GOLANGCI_LINT_VERSION}
+
+FROM build-base AS validate
+COPY --from=golangci-lint /bin/golangci-lint /usr/local/bin/golangci-lint
+RUN --mount=type=cache,target=/root/.cache/go/modcache \
+    --mount=type=cache,target=/root/.cache/go/cache \
+    --mount=type=cache,target=/root/.cache/golangci-lint \
+    golangci-lint run --timeout 10m \
+    && test -z "$(go fmt ./... | tee /dev/stderr)"

@@ -1,0 +1,59 @@
+name: Dev image
+
+# Every commit pushed to a branch of this repository gets a test image tagged sha-<commit>,
+# without waiting for the tests. Releases come from image.yml, which does wait for them.
+on:
+  push:
+    branches:
+      - '**'
+      - '!dependabot/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-image-${{ github.sha }}
+
+env:
+  IMAGE: ghcr.io/glueops/system-upgrade-controller
+  TAG: sha-${{ github.sha }}
+
+jobs:
+  publish:
+    name: Build and push the image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Log in to GHCR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "${GITHUB_TOKEN}" | docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+
+      # the same commit pushed to a second branch, or a re-run, already has its image
+      - name: Check whether this commit already has an image
+        id: existing
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          rc=0
+          ./scripts/image-exists "${IMAGE}" "${TAG}" || rc=$?
+          [ "${rc}" -le 1 ] || exit 1
+          echo "found=${rc}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build and push linux/amd64 and linux/arm64
+        if: steps.existing.outputs.found == '1'
+        run: make fork-push-image TAG="${TAG}"
+
+      - name: Report the digest
+        run: |
+          digest=$(docker buildx imagetools inspect "${IMAGE}:${TAG}" --format '{{.Manifest.Digest}}')
+          echo "\`${IMAGE}:${TAG}@${digest}\`" >> "${GITHUB_STEP_SUMMARY}"
+          echo "${IMAGE}:${TAG}@${digest}"

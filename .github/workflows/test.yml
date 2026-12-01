@@ -1,0 +1,67 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Lint, unit tests, image build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # a resync can bring back upstream workflows that publish releases, charts or images
+      - name: Only the fork's workflows exist
+        run: test "$(echo .github/workflows/*)" = ".github/workflows/dev-image.yml .github/workflows/image.yml .github/workflows/test.yml"
+
+      - name: Lint, unit tests and image build
+        run: make fork-check
+
+  e2e:
+    name: e2e (${{ matrix.case }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # one k3d cluster per job; keep in sync with WORKERS in scripts/e2e-k3d
+        case: [start-gate, per-node-gate, failure-retry, held-back, no-window, upstream, regression]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install k3d
+        run: sudo ./scripts/install-k3d
+
+      - name: Run e2e
+        timeout-minutes: 40
+        env:
+          CASE: ${{ matrix.case }}
+        run: make e2e-k3d
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: e2e-${{ matrix.case }}-${{ github.run_attempt }}
+          path: |
+            dist/e2e
+            !dist/e2e/**/kubeconfig
+          retention-days: 7

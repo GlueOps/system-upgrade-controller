@@ -1,0 +1,201 @@
+# GlueOps fork of system-upgrade-controller
+
+## What this is
+
+[rancher/system-upgrade-controller](https://github.com/rancher/system-upgrade-controller) plus one
+patch: a Plan's `spec.window` is a per-node start gate. Upstream checks the window only while no node
+is applying, so a rollout that starts inside the window keeps starting nodes after it closes. Here no
+node starts outside the window; a node already in `status.applying` finishes, including Job retries.
+
+The patch was introduced in commit [`631cbd7785b2130115a39f8e77b7b0b886107f2c`](https://github.com/GlueOps/system-upgrade-controller/commit/631cbd7785b2130115a39f8e77b7b0b886107f2c).
+`git diff "$(sed -n 's/^UPSTREAM_TAG := //p' GNUmakefile)" main` shows everything the fork changes today.
+
+The only thing published is the image `ghcr.io/glueops/system-upgrade-controller`: release tags
+`<upstream tag>-glueops.<N>`, and a test tag `sha-<full commit>` for every commit pushed to a branch.
+
+## Hard rules
+
+- Image only. No Helm chart (`charts/`, if upstream has one, stays as upstream), no GitHub Release,
+  no release assets, never a `latest` tag.
+- No other behaviour change, and no CRD, API or manifest schema change.
+- No PRs or issues against rancher/system-upgrade-controller. Push only to GlueOps/system-upgrade-controller.
+- Docker and k3d only. Go, linters, kubectl and ginkgo run in containers; clusters are k3d clusters.
+- `main` is an upstream release tag plus GlueOps commits. Every change lands by pull request. Upstream
+  comes in only by merging a release tag (see Resync); never merge upstream `master`, and never a
+  pre-release unless the owner asks. The fork's `master` branch is upstream's and is not used.
+- Keep the fork's footprint small so resyncs stay easy: prefer new files over edits to upstream files.
+  The upstream files edited today are `pkg/upgrade/handle_upgrade.go`, `package/Dockerfile` (stages
+  appended at the end), `README.md` (one section), `.github/renovate.json`, and the deleted workflows.
+- Tags are `<upstream tag>-glueops.<N>`, e.g. `v0.21.1-glueops.1`. The core version is the upstream tag
+  `main` is based on (`UPSTREAM_TAG` in `GNUmakefile`), never invented or bumped. N starts at 1 on each
+  upstream tag and goes up by 1 per build. Git tag and image tag are identical and point at the same
+  commit on `main`. Never move, reuse or overwrite a tag.
+- No new Go module dependencies: `go.mod` and `go.sum` stay as upstream.
+- Do not weaken, skip or delete a test to make it pass.
+
+## Repo map (fork-owned files)
+
+| Path | What |
+|---|---|
+| `pkg/upgrade/plan/window.go`, `window_test.go` | the gate as a pure function, and its table-driven unit tests |
+| `pkg/upgrade/handle_upgrade.go` | the only upstream Go file edited: calls the gate after node selection |
+| `e2e/suite/plan_window_test.go` | the fork's e2e cases, one Ginkgo label per worker |
+| `GNUmakefile` | fork targets; includes upstream's `Makefile`, which is not edited. Holds `UPSTREAM_TAG` |
+| `scripts/e2e-k3d` | the e2e runner: one k3d cluster per worker. Holds the k3d and K3s pins |
+| `scripts/install-k3d` | installs the pinned k3d on CI runners |
+| `scripts/image-exists` | tells the image workflows whether a tag is already on GHCR |
+| `package/Dockerfile` | upstream's, with `unit-test`, `golangci-lint` and `validate` stages appended |
+| `.github/workflows/test.yml`, `image.yml`, `dev-image.yml` | the only workflows; upstream's are deleted |
+
+## Build and test
+
+| Command | What it does |
+|---|---|
+| `make fork-image` | build `ghcr.io/glueops/system-upgrade-controller:dev` for this machine |
+| `make fork-check` | golangci-lint, `go fmt`, unit tests and the image build, concurrently, in containers |
+| `make e2e-k3d` | build once, then every e2e worker in parallel, each on its own k3d cluster (1 server, 3 agents) |
+| `make e2e-k3d PARALLEL=1` | the same, one cluster at a time |
+| `make e2e-k3d CASE=per-node-gate` | one worker; add `FOCUS='<regex>'` to narrow it to matching specs |
+| `make e2e-k3d KEEP=1` | leave the clusters up; get a kubeconfig with `k3d kubeconfig get <name>` |
+| `make e2e-k3d-regression` | case f only |
+| `make e2e-k3d-clean` | delete every `suc-e2e-*` cluster, test container and leftover image, from any run |
+
+`PARALLEL` defaults to the number of workers, capped by CPUs. A full parallel run takes about 7 minutes,
+a serial one about 22. The runner checks inotify limits and Docker address pools first and stops with the
+exact host change if they are too low. Output is in `dist/e2e/<run-id>/<worker>/`: `test.log` (Ginkgo),
+`worker.log` (cluster setup), `plan-events.txt`, `plans.yaml`, `objects.txt`, `nodes.txt`, and
+`controller-<namespace>.log` for a failed spec, whose namespace is kept until the cluster is deleted.
+
+Each worker deploys upstream's CRD and manifest with only the image overridden and waits for it to roll
+out. The specs themselves run against the controller that upstream's e2e framework deploys per test
+namespace, because the manifest's controller only watches its own namespace.
+
+What each worker proves (the windows are real clock time, in UTC, built from the time the spec starts):
+
+| Worker | Case | Proves |
+|---|---|---|
+| `start-gate` | a | a Plan created before its window opens reports Waiting and has no Job until the window opens |
+| `per-node-gate` | b | with a window that closes during the first node, that Job finishes and its node is uncordoned, no other node gets a Job, a label or a cordon, and the Plan reports Waiting, not Complete |
+| | c | when the window is moved to reopen, the remaining nodes are upgraded and the Plan completes |
+| `failure-retry` | d | a pod that fails just before the window closes is retried in the same Job after it closes, succeeds, and the node is uncordoned; a version change while the Plan then waits starts no node |
+| `no-window` | e | a Plan without a window goes through all nodes back to back and never waits |
+| `held-back` | | with concurrency 2, a node held back while another is still running starts within a minute of the window reopening. This guards the controller's one-minute re-check; a node status update in that minute would also start the node, so a pass is strong but not absolute proof |
+| `upstream` | | upstream's own specs still pass. Its cluster has one agent, like upstream's e2e cluster |
+| `regression` | f | case b fails against the unmodified upstream image `rancher/system-upgrade-controller:$UPSTREAM_TAG` on the "Job was created after the window closed" assertion. If this worker fails, upstream has changed the window behaviour: stop and ask whether the patch is still needed |
+
+A waiting Plan has an empty `status.applying`. The window's end time is inclusive through its whole second.
+
+### Known flakes in upstream's specs (do not spend time on these)
+
+Both were reproduced on 2026-12-01 with the unmodified `rancher/system-upgrade-controller:v0.21.1`
+image, 12 runs of the `upstream` worker each, so neither comes from the patch.
+
+- **Three agents: 6 of 12 runs failed.** Upstream's specs wait for "at least one finished Job" with a
+  5 second poll and then assert exactly one. On more than one eligible node the Plan moves on within
+  seconds and the poll sees two. This is why the `upstream` worker uses a single agent. Do not run
+  upstream's specs on the 3-agent clusters.
+- **One agent: 1 of 12 runs failed**, a different spec each time, with "timed out waiting for the
+  condition". It is a race in upstream's controller: every Job is first created paused, deleted by the
+  Job handler as out of turn, and created again on the next pass. When that pass runs before the
+  delete has landed, it patches the existing Job instead of creating one; the delete then removes it,
+  and nothing recreates it until the Plan changes. Signature: the Plan has a `SyncJob` event
+  and a node in `status.applying` but no Job, and `controller-<namespace>.log` has one
+  `DesiredSet - Created` followed by `DesiredSet - Patch` for that Job. If the `upstream` worker fails
+  with this signature, re-run it. Any other failure is real. The same race exists in production
+  upstream; fixing it is outside this fork's scope unless the owner asks.
+
+## CI and release
+
+`test.yml` runs `make fork-check` and one e2e job per worker on pull requests and on pushes to `main`.
+`image.yml` runs on `v*-glueops.*` tags: it checks that the tag is `<UPSTREAM_TAG>-glueops.<N>`, sits on
+`main`, and has the upstream tag as an ancestor; runs `test.yml`; then builds linux/amd64 and
+linux/arm64 and pushes the image with `GITHUB_TOKEN`. It refuses to push a tag that already exists.
+
+`dev-image.yml` pushes `ghcr.io/glueops/system-upgrade-controller:sha-<full commit>` for every commit
+pushed to a branch of this repository, without waiting for the tests, so a branch can be tried on a
+cluster. These images are not releases and are never cleaned up automatically.
+
+To cut a release (N + 1 on the current upstream tag) once the change is merged to `main`:
+
+```bash
+R=GlueOps/system-upgrade-controller                 # always name the fork: plain gh resolves to rancher here
+git fetch origin --tags
+git checkout main && git pull --ff-only
+U=$(sed -n 's/^UPSTREAM_TAG := //p' GNUmakefile)
+git tag -l "$U-glueops.*"                           # git tags already used
+gh api "/orgs/GlueOps/packages/container/system-upgrade-controller/versions" \
+  --paginate -q '.[].metadata.container.tags[]'     # image tags already used
+T="$U-glueops.<next unused N>"
+git tag "$T" && git push origin "$T"                # one tag, never --tags
+gh run watch --repo "$R" "$(gh run list --repo "$R" --workflow image.yml --limit 1 --json databaseId -q '.[0].databaseId')"
+docker logout ghcr.io && docker pull "ghcr.io/glueops/system-upgrade-controller:$T"
+```
+
+## Resync with a new upstream release
+
+`main` is protected by the organization's ruleset: changes need a pull request with an approval, and
+force-pushes are blocked. So a resync merges the new upstream release tag into `main` through a PR; it
+is never a rebase.
+
+```bash
+# a. upstream remote and tags
+git remote get-url upstream || git remote add upstream https://github.com/rancher/system-upgrade-controller.git
+git fetch upstream --tags
+git fetch origin
+
+# b. pick the new release tag: a release, never master, never a pre-release unless the owner asks
+NEW=<new upstream tag>
+
+# c. merge that tag into a branch off main
+git checkout -b "resync/$NEW" origin/main
+git merge --no-ff "$NEW"
+```
+
+- d. Conflicts: resolve the patch by intent (per-node start gate), not by forcing the old diff. If
+  upstream changed or fixed the window logic in `handle_upgrade.go`, stop and ask the owner whether the
+  patch is still needed. A deleted workflow that upstream edited resolves with `git rm`. Take upstream's
+  side for everything the fork does not own (see the repo map), including `go.mod` and `go.sum`.
+- e. Re-review `.github/workflows`: delete any workflow the merge brought back or added; only
+  `test.yml`, `image.yml` and `dev-image.yml` may exist (CI checks this). Workflows on the fork's
+  `master` branch are disabled in the repository's Actions settings; if upstream added one, disable it
+  there too (`gh workflow disable <file> --repo GlueOps/system-upgrade-controller`). Never push upstream's tags or `master` to the fork.
+- f. Set `UPSTREAM_TAG := $NEW` in `GNUmakefile`. Check `git merge-base --is-ancestor "$NEW" HEAD`
+  succeeds and `git diff "$NEW" -- go.mod go.sum` is empty. Run `make fork-check` and `make e2e-k3d`.
+- g. Open the PR with `git push origin "resync/$NEW"` and
+  `gh pr create --repo GlueOps/system-upgrade-controller --base main --head "resync/$NEW" --title "chore: resync with upstream $NEW" --body "..."`.
+  Always pass `--repo`: in a clone with an `upstream` remote, plain `gh` targets rancher's repo. Merge it with
+  **"Create a merge commit"**. A squash or rebase merge drops upstream's history, the new tag is then
+  not an ancestor of `main`, and the image workflow rejects the release.
+- h. Cut `$NEW-glueops.1` from `main` as in "CI and release" above, and confirm the anonymous pull.
+
+Resync report checklist:
+
+```
+- [ ] New upstream tag: ...   Previous: ...
+- [ ] Merged the release tag (not master) into main by PR, with a merge commit
+- [ ] Patch conflicts: none / re-applied by intent (describe)
+- [ ] Upstream window logic unchanged (regression worker still passes)
+- [ ] go.mod and go.sum identical to the upstream tag
+- [ ] .github/workflows holds only test.yml, image.yml and dev-image.yml; new upstream workflows disabled on master
+- [ ] UPSTREAM_TAG updated in GNUmakefile
+- [ ] make fork-check and make e2e-k3d pass (paste the summary table; note any known-flake re-run)
+- [ ] Tag <tag>-glueops.1 pushed from main; image workflow green; digest: ...
+- [ ] Anonymous pull works
+```
+
+## Decisions
+
+- Everything lands on `main` by PR; upstream comes in by merging a release tag, never by rebase.
+- The Waiting event text is upstream's and stays, although it now also appears mid-rollout.
+- A Plan that goes to Waiting clears `status.applying`, so a version change while it waits cannot restart
+  a finished node outside the window.
+- The upstream manifest is deployed in e2e as a rollout check only; specs use the framework's controller.
+- A Plan holding nodes back while others finish is re-checked every minute (needed for concurrency > 1).
+- The `upstream` e2e worker runs on 1 server + 1 agent; every other worker on 1 server + 3 agents.
+- Upstream's two known flakes are documented above and are not retried automatically or worked around.
+- Case f runs on every CI run, not only at resync.
+- Every pushed branch commit gets an untested `sha-<commit>` image; only `-glueops.<N>` tags are releases.
+- `GNUmakefile` wraps upstream's `Makefile`, and upstream's sonobuoy `make e2e` is not used.
+- Renovate is off (`.github/renovate.json`): dependency updates come from upstream releases.
+- A tag ruleset on `v*-glueops.*` (restrict creation, block update and deletion) is recommended but not
+  applied. Production should pin the image by digest.
