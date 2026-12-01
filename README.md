@@ -9,7 +9,7 @@ finishes, the remaining nodes wait for the next window, and the Plan reports `Wa
 
 The image is `ghcr.io/glueops/system-upgrade-controller:<upstream tag>-glueops.<N>`, for example
 `ghcr.io/glueops/system-upgrade-controller:v0.21.1-glueops.1`. It is public, so no pull secret is needed.
-Every commit pushed to a branch also gets an untested `sha-<commit>` image for trying it out.
+Every commit pushed to a branch also gets an untested `sha-<commit>` image for trying it out, deleted after 5 days.
 
 A Helm chart is published with each release; see
 [charts/glueops-system-upgrade-controller](charts/glueops-system-upgrade-controller/README.md). Any chart under

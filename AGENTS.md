@@ -142,12 +142,19 @@ fails, make the package public in its settings on GitHub and re-run that job.
 pushed to a branch of this repository, and the chart at version `0.0.0-sha-<full commit>` that installs
 it, without waiting for the tests, so a branch can be tried on a cluster. They are not releases.
 
-`cleanup.yml` deletes those test builds once they are 5 days old, every day: image tags `sha-*` and
-chart versions `0.0.0-sha-*`, and nothing else (`*-glueops.*` is excluded outright). On a pull request
-that changes the workflow it only logs what it would delete; `gh workflow run cleanup.yml --repo
-GlueOps/system-upgrade-controller -f dry-run=true` does the same on demand. Deleting needs each package
-to give this repository the Admin role in its settings ("Manage Actions access"). The run log lists the
-ID of every deleted version, which GitHub can restore for 30 days.
+`cleanup.yml` deletes those test builds every day once they are 5 days old, counted from the push:
+image tags `sha-*` and chart versions `0.0.0-sha-*`, and nothing else (`*-glueops.*` is excluded
+outright).
+- Anything pinned to a test build stops working after 5 days: a node without the image cached fails to
+  pull it, and the chart can no longer be fetched. To get one back, push the commit to a branch again
+  and `dev-image.yml` rebuilds it; to keep a build, cut a release.
+- On a pull request that changes the workflow it deletes nothing and ignores the age limit, so its log
+  lists every tag the patterns match. `gh workflow run cleanup.yml --repo GlueOps/system-upgrade-controller
+  -f dry-run=true` also deletes nothing, but keeps the 5 day limit.
+- Deleting needs each package to give this repository the Admin role in its settings ("Manage Actions
+  access"); without it the run fails and deletes nothing.
+- GitHub disables a schedule after 60 days without repository activity. If test builds pile up, run
+  `gh workflow enable cleanup.yml --repo GlueOps/system-upgrade-controller`.
 
 To cut a release (N + 1 on the current upstream tag) once the change is merged to `main`:
 
