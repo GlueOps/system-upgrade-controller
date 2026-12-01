@@ -1,0 +1,368 @@
+#!/bin/bash
+# Runs the e2e suite on throwaway k3d clusters, one cluster per worker. See AGENTS.md.
+#
+#   scripts/e2e-k3d run     all workers, PARALLEL at a time (CASE=<worker> runs just one)
+#   scripts/e2e-k3d clean   delete every cluster and test container left behind by any run
+#
+# Settings: PARALLEL=<n>  KEEP=1 (keep clusters)  CASE=<worker>  FOCUS=<ginkgo focus regex, needs CASE>
+
+set -e -o pipefail
+
+cd "$(dirname "$0")/.."
+
+# renovate-style pins; k3d itself is the only tool needed on the host besides docker
+K3D_VERSION="v5.9.0"
+K3S_IMAGE="rancher/k3s:v1.35.5-k3s1"
+KUBECTL_IMAGE="rancher/kubectl:v1.30.3" # also the controller's default image for cordon and drain
+# images the cluster and the tests would otherwise pull from Docker Hub on every node
+CLUSTER_IMAGES="library/alpine:3.18 ${KUBECTL_IMAGE} rancher/mirrored-pause:3.6 rancher/mirrored-coredns-coredns:1.14.3"
+
+: "${UPSTREAM_TAG:?run this through make (make e2e-k3d)}"
+: "${FORK_IMAGE:?run this through make (make e2e-k3d)}"
+: "${ARCH:?run this through make (make e2e-k3d)}"
+UPSTREAM_IMAGE="rancher/system-upgrade-controller:${UPSTREAM_TAG}"
+REGRESSION_MARKER="REGRESSION: a Job was created after the window closed"
+
+PREFIX="suc-e2e"
+RUN_LABEL="suc-e2e.run"
+RUN_ID="${RUN_ID:-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')}"
+OUT="dist/e2e/${RUN_ID}"
+CONTROLLER_IMAGE="${FORK_IMAGE}:e2e-${RUN_ID}"
+TESTS_IMAGE="${PREFIX}-tests:${RUN_ID}"
+# inotify instances one idle cluster of 4 nodes uses is about 50
+INOTIFY_INSTANCES_PER_CLUSTER=64
+INOTIFY_WATCHES=65536
+START=${START:-$(date +%s)}
+export RUN_ID START
+
+# worker name = cluster name suffix = Ginkgo label of the specs it runs
+WORKERS=(per-node-gate no-window held-back failure-retry start-gate upstream regression)
+
+worker-filter() {
+    case "$1" in
+        upstream) echo '!window' ;;
+        regression) echo 'per-node-gate' ;;
+        *) echo "$1" ;;
+    esac
+}
+
+cluster-name() {
+    echo "${PREFIX}-${RUN_ID}-$1"
+}
+
+say() {
+    local t=$(($(date +%s) - START))
+    printf '[%02d:%02d] %s\n' $((t / 60)) $((t % 60)) "$*"
+}
+
+die() {
+    echo "e2e-k3d: $*" >&2
+    exit 2
+}
+
+preflight() {
+    command -v docker >/dev/null || die "docker is not installed"
+    command -v k3d >/dev/null || die "k3d is not installed; install k3d ${K3D_VERSION}"
+    local have
+    have=$(k3d version | awk '/^k3d version/ {print $3}')
+    [ "${have}" = "${K3D_VERSION}" ] || die "k3d ${have} is installed but this suite is pinned to ${K3D_VERSION}"
+
+    local instances watches need
+    instances=$(cat /proc/sys/fs/inotify/max_user_instances)
+    watches=$(cat /proc/sys/fs/inotify/max_user_watches)
+    need=$((PARALLEL * INOTIFY_INSTANCES_PER_CLUSTER))
+    if [ "${instances}" -lt "${need}" ] || [ "${watches}" -lt "${INOTIFY_WATCHES}" ]; then
+        die "preflight failed: fs.inotify.max_user_instances=${instances} and max_user_watches=${watches}, but ${PARALLEL} clusters need ${need} and ${INOTIFY_WATCHES}.
+Nothing was created. Run this on the Docker host, then re-run:
+    sudo sysctl -w fs.inotify.max_user_instances=$((need > 1024 ? need : 1024)) fs.inotify.max_user_watches=524288
+Or run fewer clusters at once: make e2e-k3d PARALLEL=1"
+    fi
+
+    # without custom pools Docker has room for about 30 bridge networks; each cluster takes one
+    local pools networks
+    pools=$(docker info --format '{{json .DefaultAddressPools}}')
+    networks=$(docker network ls -q --filter driver=bridge | wc -l)
+    if [ "${pools}" = "null" ] && [ $((networks + PARALLEL)) -gt 28 ]; then
+        die "preflight failed: ${networks} Docker bridge networks exist and ${PARALLEL} more are needed, which exceeds Docker's default address pools.
+Nothing was created. Remove unused networks (docker network ls), run fewer clusters (make e2e-k3d PARALLEL=1),
+or add this to /etc/docker/daemon.json on the Docker host and restart Docker:
+    \"default-address-pools\": [{\"base\": \"10.200.0.0/16\", \"size\": 24}]"
+    fi
+
+    local stray
+    stray=$(k3d cluster list --no-headers 2>/dev/null | awk -v p="${PREFIX}-" 'index($1, p) == 1' | wc -l)
+    if [ "${stray}" -gt 0 ]; then
+        echo "e2e-k3d: note: ${stray} clusters from other runs exist; they are left alone. Remove them: make e2e-k3d-clean"
+    fi
+}
+
+# build both images once and put everything the clusters need into one tarball
+prepare() {
+    mkdir -p "${OUT}"
+    make --no-print-directory fork-image FORK_TAG="e2e-${RUN_ID}" >"${OUT}/build-controller.log" 2>&1 &
+    local controller=$!
+    make --no-print-directory buildx BUILDX_TARGET=e2e-tests BUILDX_TAG_ARGS="--tag ${TESTS_IMAGE}" \
+        BUILDX_EXTRA_ARGS="--load --provenance=false" >"${OUT}/build-tests.log" 2>&1 &
+    local tests=$!
+    wait ${controller} || { tail -n 40 "${OUT}/build-controller.log" >&2; die "controller image build failed (${OUT}/build-controller.log)"; }
+    wait ${tests} || { tail -n 40 "${OUT}/build-tests.log" >&2; die "e2e tests image build failed (${OUT}/build-tests.log)"; }
+    say "images built"
+
+    local image images="${K3S_IMAGE} ${CLUSTER_IMAGES}"
+    [[ " ${SELECTED[*]} " == *" regression "* ]] && images="${images} ${UPSTREAM_IMAGE}"
+    for image in ${images}; do
+        docker image inspect "${image}" >/dev/null 2>&1 || docker pull --quiet --platform "linux/${ARCH}" "${image}" >/dev/null \
+            || die "could not pull ${image}"
+    done
+    # --platform keeps the tarball importable by containerd when Docker uses the containerd image store
+    docker save --platform "linux/${ARCH}" --output "${OUT}/images.tar" "${CONTROLLER_IMAGE}" ${images/${K3S_IMAGE}/}
+    chmod a+r "${OUT}/images.tar"
+
+    # the upstream manifest, with only the image overridden
+    docker run --rm -v "${PWD}:/repo:ro" -w /repo "${KUBECTL_IMAGE}" kustomize . >"${OUT}/manifest.yaml"
+    cat pkg/crds/yaml/generated/*.yaml >"${OUT}/crd.yaml"
+    say "images pulled and saved"
+}
+
+# everything below runs once per worker, in its own process group, with output in ${OUT}/<worker>/worker.log
+
+kubectl() {
+    docker run --rm -i --network "k3d-${CLUSTER}" --user "$(id -u):$(id -g)" -v "${PWD}/${DIR}/kubeconfig:/kubeconfig:ro" \
+        "${KUBECTL_IMAGE}" --kubeconfig /kubeconfig "$@"
+}
+
+result() {
+    echo "$1" >"${DIR}/result"
+    echo "$2" >"${DIR}/detail"
+}
+
+worker() {
+    CLUSTER=$(cluster-name "$1")
+    DIR="${OUT}/$1"
+    result ERROR "worker did not finish"
+    run-specs "$1" || true
+    [ "${KEEP}" = 1 ] || k3d cluster delete "${CLUSTER}" || true
+}
+
+run-specs() {
+    local name=$1 image=${CONTROLLER_IMAGE}
+    [ "${name}" = regression ] && image=${UPSTREAM_IMAGE}
+
+    # upstream's specs expect one Job per Plan, so they get upstream's own e2e topology: a single agent
+    local agents=3
+    [ "${name}" = upstream ] && agents=1
+    echo "creating cluster ${CLUSTER}"
+    k3d cluster create "${CLUSTER}" --servers 1 --agents "${agents}" --no-lb --image "${K3S_IMAGE}" \
+        --kubeconfig-update-default=false --kubeconfig-switch-context=false \
+        --k3s-arg "--disable=traefik,servicelb,metrics-server,local-storage@server:*" \
+        --volume "${PWD}/${OUT}/images.tar:/var/lib/rancher/k3s/agent/images/e2e.tar@all" \
+        --wait --timeout 300s || { result ERROR "cluster was not created"; return 1; }
+    (umask 077 && k3d kubeconfig get "${CLUSTER}" |
+        sed -E "s#server: https://.*#server: https://k3d-${CLUSTER}-server-0:6443#" >"${DIR}/kubeconfig")
+    # the API server can refuse connections for a moment after k3d reports the cluster as created,
+    # and agents register a little later than the server
+    local node tries deadline=$((SECONDS + 180))
+    until [ "$(kubectl get nodes --no-headers 2>/dev/null | wc -l)" -eq $((agents + 1)) ] &&
+        kubectl wait --for=condition=Ready nodes --all --timeout=10s; do
+        [ ${SECONDS} -lt ${deadline} ] || { result ERROR "nodes did not become Ready"; return 1; }
+        sleep 3
+    done
+    # k3s loads the tarball in the background, so a node can be Ready before its images are there
+    for node in $(k3d node list --no-headers | awk -v c="k3d-${CLUSTER}-" 'index($1, c) == 1 {print $1}'); do
+        tries=0
+        until docker exec "${node}" crictl images | grep -qF "${image%:*}"; do
+            tries=$((tries + 1))
+            [ ${tries} -lt 60 ] || { result ERROR "image ${image} was not imported on ${node}"; return 1; }
+            sleep 2
+        done
+    done
+
+    echo "deploying the upstream CRD and manifest with image ${image}"
+    kubectl apply -f - <"${OUT}/crd.yaml" &&
+        sed -E "s#image: rancher/system-upgrade-controller:.*#image: ${image}#" "${OUT}/manifest.yaml" | kubectl apply -f - &&
+        kubectl -n system-upgrade rollout status deployment/system-upgrade-controller --timeout=180s ||
+        { result ERROR "the upstream manifest did not roll out"; return 1; }
+
+    echo "running specs labelled $(worker-filter "${name}")"
+    local args=(run -v --no-color --timeout=30m --fail-on-empty --output-dir=/results --junit-report=junit.xml
+        "--label-filter=$(worker-filter "${name}")")
+    # upstream runs its own specs in parallel
+    [ "${name}" = upstream ] && args+=(-p)
+    [ -n "${FOCUS}" ] && args+=("--focus=${FOCUS}")
+    local rc=0
+    docker run --rm --init --name "${CLUSTER}-tests" --label "${RUN_LABEL}=${RUN_ID}" --network "k3d-${CLUSTER}" \
+        --user "$(id -u):$(id -g)" -e HOME=/tmp -e KUBECONFIG=/results/kubeconfig \
+        -e SYSTEM_UPGRADE_CONTROLLER_IMAGE="${image}" -v "${PWD}/${DIR}:/results" \
+        --entrypoint /bin/ginkgo "${TESTS_IMAGE}" "${args[@]}" /bin/system-upgrade-controller.test -- \
+        --provider=local --delete-namespace-on-failure=false >"${DIR}/test.log" 2>&1 || rc=$?
+
+    collect
+    if [ "${name}" = regression ]; then
+        if [ ${rc} -eq 0 ]; then
+            result FAIL "the per-node gate spec passed against ${image}; it does not detect the bug"
+        elif grep -qF "${REGRESSION_MARKER}" "${DIR}/test.log"; then
+            result PASS "failed against ${image} as expected: a Job was created after the window closed"
+        else
+            result ERROR "failed against ${image}, but not on the per-node gate assertion; no conclusion"
+        fi
+    elif [ ${rc} -eq 0 ]; then
+        result PASS "$(grep -aE '^Ran [0-9]+ of [0-9]+ Specs' "${DIR}/test.log" | tail -n 1)"
+    else
+        result FAIL "$(grep -aE '^ *\[(FAIL|TIMEDOUT|PANICKED|INTERRUPTED)\]' "${DIR}/test.log" | tail -n 1 | sed 's/^ *//')"
+    fi
+}
+
+# plan events, plans, jobs and nodes, plus controller logs. A failed spec keeps its namespace
+# (and so its controller) because of --delete-namespace-on-failure=false.
+collect() {
+    {
+        kubectl get events --all-namespaces --sort-by=.lastTimestamp \
+            --field-selector involvedObject.kind=Plan >"${DIR}/plan-events.txt"
+        kubectl get plans.upgrade.cattle.io,jobs,pods --all-namespaces -o wide >"${DIR}/objects.txt"
+        kubectl get plans.upgrade.cattle.io --all-namespaces -o yaml >"${DIR}/plans.yaml"
+        kubectl get nodes --show-labels >"${DIR}/nodes.txt"
+        local ns
+        for ns in $(kubectl get deployments --all-namespaces -l app.kubernetes.io/component=controller \
+            -o 'jsonpath={.items[*].metadata.namespace}'); do
+            kubectl -n "${ns}" logs "deployment/${ns}" --tail=-1 >"${DIR}/controller-${ns}.log"
+        done
+    } 2>>"${DIR}/collect-errors.log" || echo "warning: could not collect everything from ${CLUSTER}"
+}
+
+# everything above runs once per worker
+
+delete-by-prefix() {
+    local prefix=$1 filter=$2 containers clusters
+    containers=$(docker ps -aq --filter "label=${filter}")
+    [ -z "${containers}" ] || docker rm -f ${containers} >/dev/null
+    clusters=$(k3d cluster list --no-headers 2>/dev/null | awk -v p="${prefix}" 'index($1, p) == 1 {print $1}')
+    [ -z "${clusters}" ] || k3d cluster delete ${clusters} 2>&1 | grep -E 'Deleting cluster|FATA|ERRO' || true
+}
+
+cleanup() {
+    local rc=$? name
+    trap - EXIT
+    trap '' INT TERM
+    set +e
+    for name in "${!PIDS[@]}"; do
+        [ -n "${ELAPSED[$name]}" ] || kill -TERM -- "-${PIDS[$name]}" 2>/dev/null
+    done
+    wait
+    if [ "${KEEP}" = 1 ]; then
+        echo "Clusters kept (KEEP=1); kubeconfig for each: k3d kubeconfig get <name>"
+        k3d cluster list --no-headers | awk -v p="${PREFIX}-${RUN_ID}-" 'index($1, p) == 1 {print "  " $1}'
+        echo "Remove them: make e2e-k3d-clean"
+    else
+        [ ${rc} -ge 130 ] && echo "Interrupted: deleting clusters, please wait..."
+        delete-by-prefix "${PREFIX}-${RUN_ID}-" "${RUN_LABEL}=${RUN_ID}"
+        docker image rm "${CONTROLLER_IMAGE}" "${TESTS_IMAGE}" >/dev/null 2>&1
+        rm -f "${OUT}/images.tar"
+    fi
+    exit ${rc}
+}
+
+# run at most PARALLEL workers at a time, printing a line when one starts or finishes and one status line a minute
+pool() {
+    local queue=("${SELECTED[@]}") running=0 name last
+    last=$(date +%s)
+    while [ ${#queue[@]} -gt 0 ] || [ ${running} -gt 0 ]; do
+        for name in "${!PIDS[@]}"; do
+            [ -z "${ELAPSED[$name]}" ] || continue
+            kill -0 "${PIDS[$name]}" 2>/dev/null && continue
+            wait "${PIDS[$name]}" || true
+            ELAPSED[$name]=$(($(date +%s) - STARTED[$name]))
+            running=$((running - 1))
+            say "$(printf '%-14s %-5s %s' "${name}" "$(cat "${OUT}/${name}/result")" "$(cat "${OUT}/${name}/detail")")"
+        done
+        while [ ${#queue[@]} -gt 0 ] && [ ${running} -lt "${PARALLEL}" ]; do
+            name=${queue[0]}
+            queue=("${queue[@]:1}")
+            mkdir -p "${OUT}/${name}"
+            setsid "${PWD}/scripts/e2e-k3d" worker "${name}" >"${OUT}/${name}/worker.log" 2>&1 &
+            PIDS[$name]=$!
+            STARTED[$name]=$(date +%s)
+            running=$((running + 1))
+            say "$(printf '%-14s started on cluster %s' "${name}" "$(cluster-name "${name}")")"
+        done
+        if [ $(($(date +%s) - last)) -ge 60 ]; then
+            last=$(date +%s)
+            for name in "${!PIDS[@]}"; do
+                [ -z "${ELAPSED[$name]}" ] || continue
+                say "$(printf '%-14s running  %s' "${name}" "$(progress "${name}")")"
+            done
+        fi
+        sleep 2
+    done
+}
+
+# the latest step of a worker: the last Ginkgo By() line, or the last line of its own log
+progress() {
+    local step
+    step=$(grep -a 'STEP:' "${OUT}/$1/test.log" 2>/dev/null | tail -n 1 | sed -E 's/^.*STEP: //; s/ @ [0-9/:. ]+$//')
+    echo "${step:-$(tail -n 1 "${OUT}/$1/worker.log" | cut -c1-100)}"
+}
+
+summary() {
+    local name failed=()
+    echo
+    printf '%-14s %-6s %-7s %s\n' WORKER RESULT TIME OUTPUT
+    for name in "${SELECTED[@]}"; do
+        local res
+        res=$(cat "${OUT}/${name}/result")
+        printf '%-14s %-6s %-7s %s\n' "${name}" "${res}" "$((ELAPSED[$name] / 60))m$((ELAPSED[$name] % 60))s" "${OUT}/${name}/"
+        [ "${res}" = PASS ] || failed+=("${name}")
+    done
+    local t=$(($(date +%s) - START))
+    echo
+    if [ ${#failed[@]} -eq 0 ]; then
+        echo "PASSED: ${#SELECTED[@]} of ${#SELECTED[@]} workers. Wall time $((t / 60))m$((t % 60))s."
+        return 0
+    fi
+    for name in "${failed[@]}"; do
+        echo "--- ${name}: $(cat "${OUT}/${name}/detail")"
+        echo "    test output ${OUT}/${name}/test.log, controller logs ${OUT}/${name}/controller-*.log, plan events ${OUT}/${name}/plan-events.txt"
+        tail -n 60 "${OUT}/${name}/test.log" 2>/dev/null || tail -n 20 "${OUT}/${name}/worker.log"
+    done
+    echo
+    echo "FAILED: ${#failed[@]} of ${#SELECTED[@]} workers (${failed[*]}). Wall time $((t / 60))m$((t % 60))s."
+    return 1
+}
+
+case "${1:-run}" in
+    clean)
+        delete-by-prefix "${PREFIX}-" "${RUN_LABEL}"
+        # a KEEP=1 run also keeps its images and image tarball
+        leftovers=$(docker image ls --format '{{.Repository}}:{{.Tag}}' | grep -E "^(${FORK_IMAGE}:e2e-|${PREFIX}-tests:)" || true)
+        [ -z "${leftovers}" ] || docker image rm ${leftovers} >/dev/null
+        rm -f dist/e2e/*/images.tar
+        ;;
+    worker)
+        worker "$2"
+        ;;
+    run)
+        SELECTED=("${WORKERS[@]}")
+        if [ -n "${CASE}" ]; then
+            [[ " ${WORKERS[*]} " == *" ${CASE} "* ]] || die "unknown CASE \"${CASE}\"; valid: ${WORKERS[*]}"
+            SELECTED=("${CASE}")
+        elif [ -n "${FOCUS}" ]; then
+            die "FOCUS needs CASE=<worker> to pick the cluster it runs on; valid: ${WORKERS[*]}"
+        fi
+        cpus=$(nproc)
+        PARALLEL=${PARALLEL:-$((${#SELECTED[@]} < cpus ? ${#SELECTED[@]} : cpus))}
+        [[ "${PARALLEL}" =~ ^[1-9][0-9]*$ ]] || die "PARALLEL must be a positive number, got \"${PARALLEL}\""
+        [ "${PARALLEL}" -le ${#SELECTED[@]} ] || PARALLEL=${#SELECTED[@]}
+        declare -A PIDS STARTED ELAPSED
+
+        echo "e2e-k3d: run ${RUN_ID}, workers: ${SELECTED[*]}, PARALLEL=${PARALLEL}, output in ${OUT}/"
+        preflight
+        trap cleanup EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        prepare
+        pool
+        summary
+        ;;
+    *)
+        die "usage: $0 [run|clean]"
+        ;;
+esac

@@ -1,0 +1,87 @@
+name: Image
+
+# Publishes ghcr.io/glueops/system-upgrade-controller:<tag> and nothing else:
+# no latest tag, no Helm chart, no GitHub Release.
+on:
+  push:
+    tags:
+      - 'v*-glueops.*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+
+env:
+  IMAGE: ghcr.io/glueops/system-upgrade-controller
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  verify:
+    name: Tag follows the fork's rules
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Tag is <upstream tag>-glueops.<N>, on main, and based on that upstream tag
+        run: |
+          upstream=$(sed -n 's/^UPSTREAM_TAG := //p' GNUmakefile)
+          [[ "${TAG}" =~ ^${upstream//./\\.}-glueops\.[1-9][0-9]*$ ]] ||
+            { echo "::error::${TAG} is not ${upstream}-glueops.<N>"; exit 1; }
+          git merge-base --is-ancestor HEAD origin/main ||
+            { echo "::error::${TAG} is not on main"; exit 1; }
+          # the fork does not carry upstream's newer tags, so take the tag from upstream itself
+          git fetch --quiet --no-tags https://github.com/rancher/system-upgrade-controller.git "refs/tags/${upstream}:refs/tags/${upstream}" ||
+            { echo "::error::could not fetch tag ${upstream} from upstream; check UPSTREAM_TAG in GNUmakefile"; exit 1; }
+          git merge-base --is-ancestor "${upstream}" HEAD ||
+            { echo "::error::upstream ${upstream} is not an ancestor of ${TAG}; was the resync squashed or rebased?"; exit 1; }
+
+  test:
+    needs: verify
+    uses: ./.github/workflows/test.yml
+
+  publish:
+    name: Build and push the image
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Log in to GHCR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "${GITHUB_TOKEN}" | docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+
+      # Anything but a clear "not found" stops the job, so a registry error can never lead to an overwrite.
+      - name: Refuse to overwrite an existing tag
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          rc=0
+          ./scripts/image-exists "${IMAGE}" "${TAG}" || rc=$?
+          if [ "${rc}" != 1 ]; then
+            echo "::error::${IMAGE}:${TAG} already exists or could not be checked; tags are never overwritten, use the next -glueops.<N>"
+            exit 1
+          fi
+
+      - name: Build and push linux/amd64 and linux/arm64
+        run: make fork-push-image TAG="${TAG}"
+
+      - name: Report the digest
+        run: |
+          digest=$(docker buildx imagetools inspect "${IMAGE}:${TAG}" --format '{{.Manifest.Digest}}')
+          echo "Published \`${IMAGE}:${TAG}@${digest}\`" >> "${GITHUB_STEP_SUMMARY}"
+          echo "${IMAGE}:${TAG}@${digest}"
