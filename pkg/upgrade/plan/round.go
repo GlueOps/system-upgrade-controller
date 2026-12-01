@@ -43,10 +43,11 @@ func StopReason(plan *upgradeapiv1.Plan) string {
 // AdoptChannelVersion reports whether a version resolved from the Plan's channel may replace the
 // one the Plan has. A round stays on one version: once a node has started on it, a new one waits
 // until every node is done, however long that takes and whatever happened to a node, unless a
-// person abandons the round. started counts the nodes that carry the Plan's current hash and the
-// Jobs made for it. A version set by hand in the spec is not subject to this.
-func AdoptChannelVersion(plan *upgradeapiv1.Plan, latest string, roundComplete bool, started int) bool {
-	roundStarted := len(plan.Status.Applying) > 0 || started > 0
+// person abandons the round. nodesDone counts the nodes that carry the Plan's current hash and
+// jobs the Jobs that exist for it, failed or not: a first node that failed has started the round
+// too. A version set by hand in the spec is not subject to this.
+func AdoptChannelVersion(plan *upgradeapiv1.Plan, latest string, roundComplete bool, nodesDone, jobs int) bool {
+	roundStarted := len(plan.Status.Applying) > 0 || nodesDone > 0 || jobs > 0
 	return plan.Status.LatestVersion == "" || plan.Status.LatestVersion == latest || roundComplete || !roundStarted || abandonsRound(plan)
 }
 

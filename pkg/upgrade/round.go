@@ -62,17 +62,20 @@ func (ctl *Controller) holdRound(obj *upgradeapiv1.Plan, latest string, jobs bat
 	}
 	// A round has started on the current version once a node carries its hash or has a Job for it,
 	// failed or not: a failed first node waits for a person like any other.
-	hash := labels.Set{upgradeapi.LabelPlanName(obj.Name): obj.Status.LatestHash}
-	done, err := nodes.List(labels.SelectorFromSet(hash))
+	planHash := upgradeapi.LabelPlanName(obj.Name)
+	done, err := nodes.List(labels.SelectorFromSet(labels.Set{planHash: obj.Status.LatestHash}))
 	if err != nil {
 		return false, err
 	}
-	hash[upgradeapi.LabelController], hash[upgradeapi.LabelPlan] = ctl.Name, obj.Name
-	started, err := jobs.List(obj.Namespace, labels.SelectorFromSet(hash))
+	started, err := jobs.List(obj.Namespace, labels.SelectorFromSet(labels.Set{
+		upgradeapi.LabelController: ctl.Name,
+		upgradeapi.LabelPlan:       obj.Name,
+		planHash:                   obj.Status.LatestHash,
+	}))
 	if err != nil {
 		return false, err
 	}
-	if upgradeplan.AdoptChannelVersion(obj, latest, complete.IsTrue(obj), len(done)+len(started)) {
+	if upgradeplan.AdoptChannelVersion(obj, latest, complete.IsTrue(obj), len(done), len(started)) {
 		return false, nil
 	}
 	ctl.note(obj, corev1.EventTypeNormal, "Held", fmt.Sprintf("Version %s waits until the round for version %s is complete", latest, obj.Status.LatestVersion))

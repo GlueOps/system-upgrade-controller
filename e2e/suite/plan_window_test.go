@@ -641,7 +641,7 @@ var _ = Describe("Plan Window", Label("window"), func() {
 		annotate(plan, upgradeplan.AnnotationPause, "")
 		finishUntilCompleteOn(plan, "r3", 10*time.Minute)
 		Expect(completedRounds(plan)).To(Equal([]string{"r1", "r3"}), "r2 was superseded and should never have been rolled out")
-		// upstream asks on every sync once the interval has passed, which here would be dozens of times
+		// a sanity bound only: every answer in this spec changes the Plan, so it does not prove the throttle
 		Expect(channelRequests.Load()).To(BeNumerically("<=", int64(time.Since(created)/channelPoll)+2), "the channel should be asked once per polling interval")
 	})
 

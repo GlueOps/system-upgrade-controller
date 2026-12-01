@@ -25,20 +25,20 @@ var _ = Describe("Rounds", func() {
 	}
 
 	DescribeTable("AdoptChannelVersion keeps a round on one version",
-		func(p *upgradeapiv1.Plan, latest string, roundComplete bool, started int, want bool) {
-			Expect(upgradeplan.AdoptChannelVersion(p, latest, roundComplete, started)).To(Equal(want))
+		func(p *upgradeapiv1.Plan, latest string, roundComplete bool, nodesDone, jobs int, want bool) {
+			Expect(upgradeplan.AdoptChannelVersion(p, latest, roundComplete, nodesDone, jobs)).To(Equal(want))
 		},
-		Entry("a Plan without a version yet takes the first one", plan("", nil), "v1", false, 0, true),
-		Entry("the same version again", plan("v1", nil, "a"), "v1", false, 1, true),
-		Entry("a new version, round complete", plan("v1", nil), "v2", true, 3, true),
-		Entry("a new version, a node in progress: wait", plan("v1", nil, "a"), "v2", false, 0, false),
-		Entry("a new version, a node failed and still applying: wait for a person", plan("v1", nil, "a"), "v2", false, 2, false),
-		Entry("a new version, between nodes or windows with a node done: wait", plan("v1", nil), "v2", false, 1, false),
-		Entry("a new version, the only node so far failed and a pause took it out of applying: wait for a person", plan("v1", nil), "v2", false, 1, false),
-		Entry("a new version, no node has started on the current one: it is superseded", plan("v1", nil), "v2", false, 0, true),
-		Entry("a new version, round abandoned", plan("v1", abandon("v1"), "a"), "v2", false, 1, true),
-		Entry("a new version, an earlier round was abandoned: wait", plan("v2", abandon("v1"), "a"), "v3", false, 1, false),
-		Entry("an empty abandon mark on a Plan without a version means nothing", plan("", abandon("")), "v1", false, 0, true),
+		Entry("a Plan without a version yet takes the first one", plan("", nil), "v1", false, 0, 0, true),
+		Entry("the same version again", plan("v1", nil, "a"), "v1", false, 1, 1, true),
+		Entry("a new version, round complete", plan("v1", nil), "v2", true, 3, 3, true),
+		Entry("a new version, a node in progress: wait", plan("v1", nil, "a"), "v2", false, 0, 1, false),
+		Entry("a new version, a node failed and still applying: wait for a person", plan("v1", nil, "a"), "v2", false, 2, 3, false),
+		Entry("a new version, between nodes or windows with a node done: wait", plan("v1", nil), "v2", false, 1, 0, false),
+		Entry("a new version, the only node so far failed and a pause took it out of applying: its Job still counts", plan("v1", nil), "v2", false, 0, 1, false),
+		Entry("a new version, no node has started on the current one: it is superseded", plan("v1", nil), "v2", false, 0, 0, true),
+		Entry("a new version, round abandoned", plan("v1", abandon("v1"), "a"), "v2", false, 1, 1, true),
+		Entry("a new version, an earlier round was abandoned: wait", plan("v2", abandon("v1"), "a"), "v3", false, 1, 1, false),
+		Entry("an empty abandon mark on a Plan without a version means nothing", plan("", abandon("")), "v1", false, 0, 0, true),
 	)
 
 	DescribeTable("StopReason",

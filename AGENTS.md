@@ -65,11 +65,15 @@ Two things are published, both by release tag `<upstream tag>-glueops.<N>`:
   on every node of every cluster that upgrades to the chart. A deliberate change updates `SHA256SUMS` in
   the same commit and is called out in the PR.
 - No behaviour change other than the patches listed under "What this is". Each makes its decisions in pure
-  functions with unit tests under `pkg/upgrade/plan/`, keeps its controller code in a file of its own
-  under `pkg/upgrade/`, is called from as few lines of `handle_upgrade.go` as it takes, and has an e2e
+  functions with unit tests under `pkg/upgrade/plan/`, keeps any controller code in a file of its own
+  under `pkg/upgrade/` (not unit tested: keep it thin), is called from as few lines of `handle_upgrade.go` as it takes, and has an e2e
   worker and a regression worker proving the e2e case fails on unmodified upstream. A new one needs the owner's
   decision. No CRD, API or manifest schema change: fork-only configuration, if ever needed, is a
   controller setting or a Plan annotation whose key contains `cattle.io/` (others are copied to Jobs).
+- The "GlueOps fork" section at the top of `README.md` is how a person learns what this fork does
+  differently from upstream, without reading code. Any change to a behaviour patch, an annotation, the
+  image or the chart updates its comparison table and notes in the same PR, in plain words and
+  describing the current state only. If the section and the code disagree, that is a bug.
 - No PRs or issues against rancher/system-upgrade-controller. Push only to GlueOps/system-upgrade-controller.
 - Docker and k3d only. Go, linters, kubectl and ginkgo run in containers; clusters are k3d clusters.
 - `main` is an upstream release tag plus GlueOps commits. Every change lands by pull request. Upstream
@@ -144,7 +148,7 @@ What each worker proves (the windows are real clock time, in UTC, built from the
 | `no-window` | e | a Plan without a window goes through all nodes back to back and never waits |
 | `held-back` | | with concurrency 2, a node held back while another is still running starts within a minute of the window reopening. This guards the controller's one-minute re-check; a node status update in that minute would also start the node, so a pass is strong but not absolute proof |
 | `version-guard` | | a version change while a node is being upgraded is held: the Job is untouched, no second Job appears, the node ends on the version it was being upgraded to, and only then is the new version adopted and rolled out, with one `Held` event and the hold message gone. A node whose Job failed does not hold a new version back and is retried with it. Deleting the Job of a held Plan lets the new version through at the one-minute re-check |
-| `rounds` | | with a channel: a version released mid-round is held while the Plan is paused with a node done, the Plan says `Paused` and starts nothing, and after the pause is removed the round finishes before a round for the new version runs. An abandoned round starts no further node and the new version is adopted without it completing. A channel version is not adopted while a node's Job has failed, until the round is abandoned. Of two versions released mid-round only the newer gets a round |
+| `rounds` | | with a channel: a version released mid-round is held while the Plan is paused with a node done, the Plan says `Paused` and starts nothing, and after the pause is removed the round finishes before a round for the new version runs. An abandoned round starts no further node and the new version is adopted without it completing. A channel version is not adopted while a node's Job has failed, until the round is abandoned. Of two versions released mid-round only the newer gets a round. A channel answer that is not a version is refused with a `ResolveFailed` event. Not covered by any spec: that the channel is asked only once per interval, that a failed request is retried, and that a stopped Plan leaves a failed node alone |
 | `upstream` | | upstream's own specs still pass. Its cluster has one agent, like upstream's e2e cluster |
 | `regression` | f | case b fails against the unmodified upstream image `rancher/system-upgrade-controller:$UPSTREAM_TAG` on the "Job was created after the window closed" assertion. If this worker fails, upstream has changed the window behaviour: stop and ask whether the patch is still needed |
 | `regression-guard` | | the first `version-guard` case fails against the unmodified upstream image on the "new version was adopted while a Job was upgrading a node" assertion. If this worker fails, upstream has changed how it adopts versions: stop and ask whether the hold is still needed |
@@ -271,6 +275,7 @@ Resync report checklist:
 - [ ] Upstream window, version-adoption and channel logic unchanged (all three regression workers still pass)
 - [ ] go.mod, go.sum and charts/system-upgrade-controller (if present) identical to the upstream tag
 - [ ] Chart check passes (default render equals upstream's manifests)
+- [ ] README "What is different" table: upstream version in its header and each upstream cell still true
 - [ ] .github/workflows holds only test.yml, image.yml, dev-image.yml and cleanup.yml; new upstream workflows disabled on master
 - [ ] UPSTREAM_TAG updated in GNUmakefile
 - [ ] make fork-check and make e2e-k3d pass (paste the summary table; note any known-flake re-run)
@@ -295,7 +300,9 @@ Resync report checklist:
 - A stopped Plan (paused or abandoned) keeps only nodes that are in progress. A node whose Job failed
   or is gone is not retried while it is stopped, and is selected like any other node afterwards.
 - After a failed Job a newer channel version waits for a person, but the node itself is left alone
-  only while its failed Job exists. Once the Job's time to live has
+  only while its failed Job exists. A paused Plan whose only started node failed holds the newer
+  version just as long: when the failed Job is deleted or its time to live removes it, nothing has
+  started any more and the newer version is adopted. Once the Job's time to live has
   removed it, any write to the Plan, including the note that a release is being held, recreates the
   Job for the current version, as upstream does for any Plan change.
 - Nothing alerts on a Plan that is paused, abandoned or otherwise not `Complete` for a long time: the
