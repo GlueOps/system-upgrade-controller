@@ -97,8 +97,8 @@ image, 12 runs of the `upstream` worker each, so neither comes from the patch.
 - **One agent: 1 of 12 runs failed**, a different spec each time, with "timed out waiting for the
   condition". It is a race in upstream's controller: every Job is first created paused, deleted by the
   Job handler as out of turn, and created again on the next pass. When that pass runs before the
-  controller's cache has seen the deletion, it patches the dying Job instead of creating one. The Job
-  disappears and nothing recreates it until the Plan changes. Signature: the Plan has a `SyncJob` event
+  delete has landed, it patches the existing Job instead of creating one; the delete then removes it,
+  and nothing recreates it until the Plan changes. Signature: the Plan has a `SyncJob` event
   and a node in `status.applying` but no Job, and `controller-<namespace>.log` has one
   `DesiredSet - Created` followed by `DesiredSet - Patch` for that Job. If the `upstream` worker fails
   with this signature, re-run it. Any other failure is real. The same race exists in production
