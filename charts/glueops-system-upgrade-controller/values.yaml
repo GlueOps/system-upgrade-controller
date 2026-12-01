@@ -1,0 +1,60 @@
+# The release namespace must allow privileged pods (the controller mounts host paths and its
+# upgrade Jobs are privileged). Where pod security is enforced, label the namespace:
+#   pod-security.kubernetes.io/enforce: privileged
+# One release per cluster: the ClusterRoles and their bindings have fixed names.
+
+image:
+  registry: ghcr.io        # "" for no registry prefix
+  repository: glueops/system-upgrade-controller
+  tag: ""                  # "" uses the chart's appVersion, the release this chart was built for
+  digest: ""               # sha256:<64 hex>; the image is then pulled by digest
+  override: ""             # a full image reference; when set, the four keys above are ignored
+
+kubectl:
+  image:                   # runs cordon and drain; keep it within one minor version of the cluster
+    registry: ""
+    repository: rancher/kubectl
+    tag: v1.30.3
+    digest: ""
+    override: ""
+
+serviceAccount:
+  name: system-upgrade     # Plans name it in spec.serviceAccountName; changing it re-runs every Plan
+
+resources: {}              # for example: {requests: {cpu: 10m, memory: 64Mi}, limits: {memory: 256Mi}}
+podAnnotations: {}
+
+# Controller settings, by environment variable name. The controller reads them only when it starts,
+# so the pod is restarted when they change. Set a key to null to leave it out.
+# The kubectl image is set with kubectl.image above.
+config:
+  SYSTEM_UPGRADE_CONTROLLER_DEBUG: "false"
+  SYSTEM_UPGRADE_CONTROLLER_THREADS: "2"
+  SYSTEM_UPGRADE_CONTROLLER_LEADER_ELECT: "true"
+  SYSTEM_UPGRADE_JOB_ACTIVE_DEADLINE_SECONDS: "900"
+  SYSTEM_UPGRADE_JOB_BACKOFF_LIMIT: "99"
+  SYSTEM_UPGRADE_JOB_IMAGE_PULL_POLICY: "Always"
+  SYSTEM_UPGRADE_JOB_KUBECTL_IMAGE_WINDOWS: ""   # only for Windows nodes
+  SYSTEM_UPGRADE_JOB_PRIVILEGED: "true"
+  SYSTEM_UPGRADE_JOB_TTL_SECONDS_AFTER_FINISH: "900"
+  SYSTEM_UPGRADE_PLAN_POLLING_INTERVAL: "15m"
+
+# The controller creates and updates the Plan CRD itself every time it starts, replacing all of the
+# CRD's labels and annotations. Install it from the chart only to have it exist before the
+# controller runs or to put annotations on it (they are restored at the next sync).
+crds:
+  install: false
+  keep: true               # helm.sh/resource-policy: keep, so uninstalling does not delete every Plan
+  annotations: {}
+
+# Off by default: Helm creates the release namespace itself. Under Argo CD, turn it on to keep the
+# Namespace a tracked object with its pod security label and your own annotations.
+namespace:
+  create: false
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+  annotations: {}
+
+# Extra objects to deploy with the controller. A map is rendered exactly as written; a string is
+# rendered as a template first (it can use .Release, .Values and so on).
+extraObjects: []

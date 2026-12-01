@@ -1,7 +1,8 @@
 name: Dev image
 
-# Every commit pushed to a branch of this repository gets a test image tagged sha-<commit>,
-# without waiting for the tests. Releases come from image.yml, which does wait for them.
+# Every commit pushed to a branch of this repository gets a test image tagged sha-<commit> and a
+# chart 0.0.0-sha-<commit> that installs it, without waiting for the tests. Releases come from
+# image.yml, which does wait for them.
 on:
   push:
     branches:
@@ -57,3 +58,36 @@ jobs:
           digest=$(docker buildx imagetools inspect "${IMAGE}:${TAG}" --format '{{.Manifest.Digest}}')
           echo "\`${IMAGE}:${TAG}@${digest}\`" >> "${GITHUB_STEP_SUMMARY}"
           echo "${IMAGE}:${TAG}@${digest}"
+
+  chart:
+    name: Package and push the chart
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check whether this commit already has a chart
+        id: existing
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          rc=0
+          ./scripts/image-exists "${IMAGE}/system-upgrade-controller" "$(./scripts/chart version "${TAG}")" || rc=$?
+          [ "${rc}" -le 1 ] || exit 1
+          echo "found=${rc}" >> "${GITHUB_OUTPUT}"
+
+      - name: Package and push
+        if: steps.existing.outputs.found == '1'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: make fork-push-chart TAG="${TAG}"
+
+      - name: Report the chart
+        run: echo "\`oci://${IMAGE}/system-upgrade-controller\` version \`$(./scripts/chart version "${TAG}")\`" >> "${GITHUB_STEP_SUMMARY}"

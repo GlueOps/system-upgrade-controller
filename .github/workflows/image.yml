@@ -1,7 +1,9 @@
 name: Image
 
-# Publishes ghcr.io/glueops/system-upgrade-controller:<tag> and nothing else:
-# no latest tag, no Helm chart, no GitHub Release.
+# Publishes the image ghcr.io/glueops/system-upgrade-controller:<tag>, then the fork's Helm chart
+# ghcr.io/glueops/system-upgrade-controller/system-upgrade-controller:<tag without the v>, and nothing
+# else: no latest tag, no GitHub Release. If a later job fails, use "Re-run failed jobs": re-running
+# every job stops at the image, which already exists.
 on:
   push:
     tags:
@@ -85,3 +87,51 @@ jobs:
           digest=$(docker buildx imagetools inspect "${IMAGE}:${TAG}" --format '{{.Manifest.Digest}}')
           echo "Published \`${IMAGE}:${TAG}@${digest}\`" >> "${GITHUB_STEP_SUMMARY}"
           echo "${IMAGE}:${TAG}@${digest}"
+
+  chart:
+    name: Package and push the chart
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # helm push replaces an existing version without complaint
+      - name: Refuse to overwrite an existing chart version
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          rc=0
+          version=$(./scripts/chart version "${TAG}")
+          ./scripts/image-exists "${IMAGE}/system-upgrade-controller" "${version}" || rc=$?
+          if [ "${rc}" != 1 ]; then
+            echo "::error::chart ${version} already exists or could not be checked; versions are never overwritten"
+            exit 1
+          fi
+
+      - name: Package and push
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: make fork-push-chart TAG="${TAG}"
+
+  chart-public:
+    name: The chart pulls anonymously
+    needs: chart
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # A new GHCR package can start private. If this fails, make the package public in its settings
+      # on GitHub and re-run this job.
+      - name: Pull without credentials
+        run: make fork-pull-chart TAG="${TAG}"
