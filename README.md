@@ -14,10 +14,21 @@ changes:
   A Plan with a `spec.version` says so with a `Held` event and in its `LatestResolved` condition. To
   let a change through sooner, delete the node's Job.
 - A Plan that follows a `spec.channel` finishes its round before it takes a newer version from the
-  channel, and waits for a person if a Job failed. Annotate the Plan with
-  `glueops.upgrade.cattle.io/pause: "true"` to stop it starting nodes, or with
-  `glueops.upgrade.cattle.io/abandon-round: <its current version>` to drop the rest of a round and move
-  on to the newest version. In both cases a node that is being upgraded finishes first.
+  channel, and waits for a person if a Job failed. Two annotations control it; with both, a node that
+  is being upgraded finishes first:
+
+  ```sh
+  # stop starting nodes, and start again
+  kubectl -n <namespace> annotate plan <plan> glueops.upgrade.cattle.io/pause=true
+  kubectl -n <namespace> annotate plan <plan> glueops.upgrade.cattle.io/pause-
+  # drop the rest of this round and move on to the channel's newest version
+  kubectl -n <namespace> annotate plan <plan> --overwrite glueops.upgrade.cattle.io/abandon-round="$(
+    kubectl -n <namespace> get plan <plan> -o jsonpath='{.status.latestVersion}')"
+  ```
+
+  `kubectl get plan <plan> -o jsonpath='{.status.conditions}'` shows `Paused` or `Abandoned` once no
+  node is in progress, and what version is waiting. If the Plan is managed from Git, put the
+  annotation there. Do not delete a release to stop a round: the one before it then gets a round.
 
 The image is `ghcr.io/glueops/system-upgrade-controller:<upstream tag>-glueops.<N>`, for example
 `ghcr.io/glueops/system-upgrade-controller:v0.21.1-glueops.1`. It is public, so no pull secret is needed.

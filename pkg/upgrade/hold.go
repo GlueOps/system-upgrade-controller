@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	upgradeapi "github.com/rancher/system-upgrade-controller/pkg/apis/upgrade.cattle.io"
@@ -67,21 +68,66 @@ func (ctl *Controller) nodesInProgress(obj *upgradeapiv1.Plan, jobs batchctlv1.J
 
 var errStopped = errors.New("the Plan is marked with " + upgradeplan.AnnotationPause + " or " + upgradeplan.AnnotationAbandonRound)
 
-const (
-	channelTimeout     = 30 * time.Second
-	roundHeldMessageOf = "Version %s waits until the round for version %s is complete"
-)
+const channelTimeout = 30 * time.Second
 
-// holdRound reports whether the version just resolved from the Plan's channel has to wait: see
-// upgradeplan.AdoptChannelVersion. The Plan says so once for each version it holds.
-func (ctl *Controller) holdRound(obj *upgradeapiv1.Plan, latest string) bool {
-	if upgradeplan.AdoptChannelVersion(obj, latest, complete.IsTrue(obj)) {
-		return false
+var channelAsked sync.Map // Plan UID -> when its channel was last asked
+
+// holdRound reports whether the version just resolved from the Plan's channel must not be adopted:
+// see upgradeplan.CheckChannelVersion and upgradeplan.AdoptChannelVersion. The Plan says why, once.
+func (ctl *Controller) holdRound(obj *upgradeapiv1.Plan, latest string, nodes corectlv1.NodeCache) (bool, error) {
+	reason, eventType := "Held", corev1.EventTypeNormal
+	message := fmt.Sprintf("Version %s waits until the round for version %s is complete", latest, obj.Status.LatestVersion)
+	if err := upgradeplan.CheckChannelVersion(obj.Spec.Channel, latest); err != nil {
+		reason, eventType = "ResolveFailed", corev1.EventTypeWarning
+		message = fmt.Sprintf("Ignoring what Spec.Channel resolved to: %v", err)
+	} else {
+		done, err := nodes.List(labels.SelectorFromSet(labels.Set{upgradeapi.LabelPlanName(obj.Name): obj.Status.LatestHash}))
+		if err != nil {
+			return false, err
+		}
+		if upgradeplan.AdoptChannelVersion(obj, latest, complete.IsTrue(obj), len(done)) {
+			return false, nil
+		}
 	}
-	message := fmt.Sprintf(roundHeldMessageOf, latest, obj.Status.LatestVersion)
 	if resolved.GetMessage(obj) != message {
-		ctl.recorder.Event(obj, corev1.EventTypeNormal, "Held", message)
+		ctl.recorder.Event(obj, eventType, reason, message)
 		resolved.Message(obj, message)
 	}
-	return true
+	return true, nil
+}
+
+// channelWait returns how long the Plan's channel must be left alone, and none when it may be
+// asked now, which it then counts as asked. It is kept in memory: a status write here would start
+// Jobs again (they are applied once per Plan resourceVersion), and asking once more after a
+// restart does no harm.
+func (ctl *Controller) channelWait(obj *upgradeapiv1.Plan) time.Duration {
+	key, now := obj.UID, time.Now()
+	if asked, ok := channelAsked.Load(key); ok {
+		if wait := upgradeplan.PollingInterval - now.Sub(asked.(time.Time)); wait > 0 {
+			return wait
+		}
+	}
+	channelAsked.Store(key, now)
+	return 0
+}
+
+// stopped says whether a person stopped the Plan from starting nodes (see upgradeplan.Stopped), and
+// which nodes then keep their Jobs: those in progress. A node whose Job failed or is gone is not
+// retried while the Plan is stopped.
+func (ctl *Controller) stopped(obj *upgradeapiv1.Plan, jobs batchctlv1.JobCache, nodes corectlv1.NodeCache) (string, []string, error) {
+	reason := upgradeplan.Stopped(obj)
+	if reason == "" {
+		return "", obj.Status.Applying, nil
+	}
+	inProgress, err := ctl.nodesInProgress(obj, jobs, nodes)
+	return reason, inProgress, err
+}
+
+// stopPlan records that a person stopped the Plan from starting nodes, and that none is in progress.
+func (ctl *Controller) stopPlan(obj *upgradeapiv1.Plan, reason string) {
+	if complete.GetReason(obj) != reason {
+		ctl.recorder.Eventf(obj, corev1.EventTypeNormal, reason, "No Node is started for version %s: %v", obj.Status.LatestVersion, errStopped)
+	}
+	obj.Status.Applying = nil
+	complete.SetError(obj, reason, errStopped)
 }

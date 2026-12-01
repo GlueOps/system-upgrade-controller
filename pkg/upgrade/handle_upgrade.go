@@ -102,6 +102,11 @@ func (ctl *Controller) handlePlans(ctx context.Context) error {
 				}
 			}
 			// no static version, poll the channel to get latest version
+			// Upstream asks again on every sync once the interval has passed; this makes it once an interval.
+			if wait := ctl.channelWait(obj); wait > 0 {
+				plans.EnqueueAfter(obj.Namespace, obj.Name, wait)
+				return status, nil
+			}
 			// upstream sets no timeout, and a channel that never answers would stop the Plan for good
 			channelCtx, cancel := context.WithTimeout(ctx, channelTimeout)
 			latest, err := upgradeplan.ResolveChannel(channelCtx, obj.Spec.Channel, obj.Status.LatestVersion, ctl.clusterID)
@@ -114,7 +119,10 @@ func (ctl *Controller) handlePlans(ctx context.Context) error {
 			}
 			latest = upgradeplan.MungeVersion(latest)
 			// A round stays on one version: a new one from the channel waits for the round to complete.
-			if ctl.holdRound(obj, latest) {
+			if held, err := ctl.holdRound(obj, latest, nodes.Cache()); held || err != nil {
+				if err != nil {
+					return status, err
+				}
 				return upgradeplan.DigestStatus(obj, secretsCache)
 			}
 			if !resolved.IsTrue(obj) || obj.Status.LatestVersion != latest {
@@ -156,14 +164,13 @@ func (ctl *Controller) handlePlans(ctx context.Context) error {
 			// in Status.Applying keep their Jobs, so they can finish (or retry), and no new node is started.
 			selectedCount := len(concurrentNodes)
 			// A person can stop a Plan from starting nodes, in the same way: see upgradeplan.Stopped.
-			stopped := upgradeplan.Stopped(obj)
-			concurrentNodes, decision := upgradeplan.FilterNodesForWindow(obj.Spec.Window, stopped != "", obj.Status.Applying, concurrentNodes, time.Now())
+			stopped, applying, err := ctl.stopped(obj, jobs.Cache(), nodes.Cache())
+			if err != nil {
+				return objects, status, err
+			}
+			concurrentNodes, decision := upgradeplan.FilterNodesForWindow(obj.Spec.Window, stopped != "", applying, concurrentNodes, time.Now())
 			if decision == upgradeplan.WindowWait && stopped != "" {
-				if complete.GetReason(obj) != stopped {
-					recorder.Eventf(obj, corev1.EventTypeNormal, stopped, "No Node is started for version %s: %v", obj.Status.LatestVersion, errStopped)
-				}
-				obj.Status.Applying = nil
-				complete.SetError(obj, stopped, errStopped)
+				ctl.stopPlan(obj, stopped)
 				return nil, obj.Status, nil
 			}
 			if decision == upgradeplan.WindowWait {

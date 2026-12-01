@@ -2,7 +2,7 @@
 
 ## What this is
 
-[rancher/system-upgrade-controller](https://github.com/rancher/system-upgrade-controller) plus two
+[rancher/system-upgrade-controller](https://github.com/rancher/system-upgrade-controller) plus three
 behaviour patches:
 
 1. **Window gate.** A Plan's `spec.window` is a per-node start gate. Upstream checks the window only
@@ -20,19 +20,26 @@ behaviour patches:
    anything back, so a fixed version still gets a failed node going. To let go of a hold by hand, delete
    the Job: the Plan is re-checked every minute while it holds. The Plan shows a hold it can tell
    without asking a channel as a `Held` event and in the message of its `LatestResolved` condition.
-3. **Rounds.** A Plan that follows a `spec.channel` stays on one version for a whole round: a newer
-   version from the channel is adopted only once the Plan is `Complete`, however many windows that
-   takes, and also when a Job has failed, so a failed node waits for a person. Upstream adopts it the
-   next time it asks the channel. The Plan says what it holds with a `Held` event and in the
-   `LatestResolved` message. A `spec.version` or Secret changed by hand is not held by this, only by
-   the version hold. Two Plan annotations give a person control; with either, a node that is being
-   upgraded finishes first:
-   - `glueops.upgrade.cattle.io/pause: "true"` starts no node until it is removed (`Complete` reason `Paused`).
-   - `glueops.upgrade.cattle.io/abandon-round: <the Plan's current version>` starts no further node
-     for that version (reason `Abandoned`) and lets the next channel version in without waiting for
-     the round. It names the version, so it applies to that round only and can stay on the Plan.
+3. **Rounds.** A Plan that follows a `spec.channel` stays on one version for a whole round. Once a
+   node has started on a version, a newer one from the channel is adopted only when the Plan is
+   `Complete`, however many windows that takes; a failed Job does not release it, so a failed node
+   waits for a person. A version no node has started on is simply replaced by a newer one. Upstream
+   adopts whatever the channel says the next time it asks. The Plan says what it holds with a `Held`
+   event and in the `LatestResolved` message. A `spec.version` or Secret changed by hand is not held
+   by this, only by the version hold. Two Plan annotations give a person control; with either, a
+   node that is being upgraded finishes first:
+   - `glueops.upgrade.cattle.io/pause` (any value but `false`) starts no node until it is removed
+     (`Complete` reason `Paused`).
+   - `glueops.upgrade.cattle.io/abandon-round: <the Plan's status.latestVersion>` starts no further
+     node for that version (reason `Abandoned`) and lets the next channel version in without waiting
+     for the round. It names the version, so it applies to that round only and can stay on the Plan.
+     A value that does not match does nothing.
 
-   The request to the channel also has a 30 second timeout; upstream has none.
+   Three smaller changes make a channel safe to follow. The request has a 30 second timeout;
+   upstream has none. The channel is asked once per polling interval (kept in memory); upstream
+   asks on every sync once the interval has passed. An answer that is not a version is refused with a `ResolveFailed`
+   event: one that cannot be a label value, or that is a part of the channel URL, which is what
+   upstream makes of a renamed repository (`latest`) or one without releases (`releases`).
 
 `git diff "$(sed -n 's/^UPSTREAM_TAG := //p' GNUmakefile)" main` shows everything the fork changes today.
 
@@ -111,7 +118,7 @@ Two things are published, both by release tag `<upstream tag>-glueops.<N>`:
 | `make e2e-k3d PARALLEL=1` | the same, one cluster at a time |
 | `make e2e-k3d CASE=per-node-gate` | one worker; add `FOCUS='<regex>'` to narrow it to matching specs |
 | `make e2e-k3d KEEP=1` | leave the clusters up; get a kubeconfig with `k3d kubeconfig get <name>` |
-| `make e2e-k3d-regression` | case f only. The version hold's is `make e2e-k3d CASE=regression-guard` |
+| `make e2e-k3d-regression` | case f only. The other two are `make e2e-k3d CASE=regression-guard` and `CASE=regression-round` |
 | `make e2e-k3d-clean` | delete every `suc-e2e-*` cluster, test container and leftover image, from any run |
 
 `PARALLEL` defaults to the number of workers, capped by CPUs. A full parallel run takes about 7 minutes,
@@ -136,7 +143,7 @@ What each worker proves (the windows are real clock time, in UTC, built from the
 | `no-window` | e | a Plan without a window goes through all nodes back to back and never waits |
 | `held-back` | | with concurrency 2, a node held back while another is still running starts within a minute of the window reopening. This guards the controller's one-minute re-check; a node status update in that minute would also start the node, so a pass is strong but not absolute proof |
 | `version-guard` | | a version change while a node is being upgraded is held: the Job is untouched, no second Job appears, the node ends on the version it was being upgraded to, and only then is the new version adopted and rolled out, with one `Held` event and the hold message gone. A node whose Job failed does not hold a new version back and is retried with it. Deleting the Job of a held Plan lets the new version through at the one-minute re-check |
-| `rounds` | | with a channel: a version released mid-round is held while the Plan is paused with a node done, the Plan says `Paused` and starts nothing, and after the pause is removed the round finishes before a round for the new version runs. An abandoned round starts no further node and the new version is adopted without it completing |
+| `rounds` | | with a channel: a version released mid-round is held while the Plan is paused with a node done, the Plan says `Paused` and starts nothing, and after the pause is removed the round finishes before a round for the new version runs. An abandoned round starts no further node and the new version is adopted without it completing. A channel version is not adopted while a node's Job has failed, until the round is abandoned. Of two versions released mid-round only the newer gets a round |
 | `upstream` | | upstream's own specs still pass. Its cluster has one agent, like upstream's e2e cluster |
 | `regression` | f | case b fails against the unmodified upstream image `rancher/system-upgrade-controller:$UPSTREAM_TAG` on the "Job was created after the window closed" assertion. If this worker fails, upstream has changed the window behaviour: stop and ask whether the patch is still needed |
 | `regression-guard` | | the first `version-guard` case fails against the unmodified upstream image on the "new version was adopted while a Job was upgrading a node" assertion. If this worker fails, upstream has changed how it adopts versions: stop and ask whether the hold is still needed |
@@ -230,8 +237,9 @@ git merge --no-ff "$NEW"
 ```
 
 - d. Conflicts: resolve each patch by intent (per-node start gate; no new version while a node is in
-  progress), not by forcing the old diff. If upstream changed or fixed the window logic or the way the
-  status handler adopts a version in `handle_upgrade.go`, stop and ask the owner whether that patch is
+  progress; a round stays on one channel version), not by forcing the old diff. If upstream changed or
+  fixed the window logic, the way the status handler adopts a version in `handle_upgrade.go`, or how a
+  channel is resolved in `plan.go`, stop and ask the owner whether that patch is
   still needed. A deleted workflow that upstream edited resolves with `git rm`. Take upstream's
   side for everything the fork does not own (see the repo map), including `go.mod`, `go.sum` and
   `charts/system-upgrade-controller/`. Nothing upstream should touch `charts/glueops-system-upgrade-controller/`.
@@ -259,7 +267,7 @@ Resync report checklist:
 - [ ] New upstream tag: ...   Previous: ...
 - [ ] Merged the release tag (not master) into main by PR, with a merge commit
 - [ ] Patch conflicts: none / re-applied by intent (describe)
-- [ ] Upstream window and version-adoption logic unchanged (both regression workers still pass)
+- [ ] Upstream window, version-adoption and channel logic unchanged (all three regression workers still pass)
 - [ ] go.mod, go.sum and charts/system-upgrade-controller (if present) identical to the upstream tag
 - [ ] Chart check passes (default render equals upstream's manifests)
 - [ ] .github/workflows holds only test.yml, image.yml, dev-image.yml and cleanup.yml; new upstream workflows disabled on master
@@ -280,10 +288,18 @@ Resync report checklist:
 - The round rule is always on for Plans with a channel, with no setting. An abandoned round with no
   newer version in the channel stays stopped until one appears or the annotation is removed. A newly
   adopted version is noticed at the next poll, up to 15 minutes after the round completes.
-- A channel that answers 2xx instead of a redirect makes upstream use the last part of the channel
-  URL as the version (`latest` for a GitHub releases link). The fork keeps that behaviour.
+- Deleting the newest release of a channel does not stop anything: clusters that adopted it carry on,
+  and the release before it then counts as a new version and gets a round of its own. Stop with the
+  pause annotation; move on with a newer release.
+- A stopped Plan (paused or abandoned) keeps only nodes that are in progress. A node whose Job failed
+  or is gone is not retried while it is stopped, and is selected like any other node afterwards.
+- A failed node waits for a person only while its failed Job exists. Once the Job's time to live has
+  removed it, any write to the Plan, including the note that a release is being held, recreates the
+  Job for the current version, as upstream does for any Plan change.
+- Nothing alerts on a Plan that is paused, abandoned or otherwise not `Complete` for a long time: the
+  controller has no metrics. The owner knows; an alert needs Plan conditions exported as metrics.
 - The version hold is always on, with no setting. It does not make a round atomic: between nodes, when
-  a Plan is Waiting or a Job has just been recreated, a pending version is adopted and the nodes already
+  a Plan is Waiting or a Job has just been recreated, a pending `spec.version` or Secret is adopted and the nodes already
   done are upgraded again. With concurrency above 1 there is rarely such a gap, because free slots are
   filled with the current version while another node runs, so a hold usually lasts to the end of the
   round. A Job that neither finishes nor fails holds until its deadline, or for ever without one, until

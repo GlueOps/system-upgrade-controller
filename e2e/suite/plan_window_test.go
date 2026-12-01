@@ -543,7 +543,7 @@ var _ = Describe("Plan Window", Label("window"), func() {
 	// the only controller timing the suite changes, with the owner's agreement; see AGENTS.md.
 	// The controller ignores an interval of a minute or less.
 	const channelPoll = 61 * time.Second
-	pollChannelEvery := func(interval time.Duration) {
+	pollChannelOften := func() {
 		name := e2e.Namespace.Name
 		deployments := e2e.ClientSet.AppsV1().Deployments(name)
 		Eventually(func() error {
@@ -552,7 +552,7 @@ var _ = Describe("Plan Window", Label("window"), func() {
 				return err
 			}
 			container := &deployment.Spec.Template.Spec.Containers[0]
-			container.Env = append(container.Env, v1.EnvVar{Name: "SYSTEM_UPGRADE_PLAN_POLLING_INTERVAL", Value: interval.String()})
+			container.Env = append(container.Env, v1.EnvVar{Name: "SYSTEM_UPGRADE_PLAN_POLLING_INTERVAL", Value: channelPoll.String()})
 			_, err = deployments.Update(ctx, deployment, metav1.UpdateOptions{})
 			return err
 		}).WithTimeout(10 * time.Second).Should(Succeed())
@@ -605,7 +605,7 @@ var _ = Describe("Plan Window", Label("window"), func() {
 	}
 
 	It("keeps a round on one version when the channel moves on", Label("rounds", "round-held"), func() {
-		pollChannelEvery(channelPoll)
+		pollChannelOften()
 		channel, release := newChannel("r1")
 		By(fmt.Sprintf("creating a Plan at %s that follows a channel, whose pods run until they are told to finish", stamp(time.Now())))
 		plan := createPlan(newChannelPlan("rounds-", channel))
@@ -627,16 +627,20 @@ var _ = Describe("Plan Window", Label("window"), func() {
 		Expect(planJobs(plan)).To(HaveLen(1), "a paused Plan should not start another node")
 		expectUntouched(plan, first.Labels[upgradeapi.LabelNode])
 		Expect(resolved.GetMessage(paused)).To(Equal("Version r2 waits until the round for version r1 is complete"))
-		Expect(planEvents(plan, "Held")()).ToNot(BeEmpty(), "the Plan should say that it is holding r2")
+		held, err := planEvents(plan, "Held")()
+		Expect(err).ToNot(HaveOccurred())
+		Expect(held).To(HaveLen(1), "the Plan should say once that it is holding r2")
+		Expect(held[0].Count).To(BeNumerically("<=", 1))
 
-		By(fmt.Sprintf("taking the pause off at %s: the round for r1 finishes, and only then is there a round for r2", stamp(time.Now())))
+		By(fmt.Sprintf("releasing r3 and taking the pause off at %s: the round for r1 finishes, then there is one round, for r3", stamp(time.Now())))
+		release("r3")
 		annotate(plan, upgradeplan.AnnotationPause, "")
-		finishUntilCompleteOn(plan, "r2", 10*time.Minute)
-		Expect(completedRounds(plan)).To(Equal([]string{"r1", "r2"}))
+		finishUntilCompleteOn(plan, "r3", 10*time.Minute)
+		Expect(completedRounds(plan)).To(Equal([]string{"r1", "r3"}), "r2 was superseded and should never have been rolled out")
 	})
 
 	It("gives up the rest of a round when a person abandons it", Label("rounds"), func() {
-		pollChannelEvery(channelPoll)
+		pollChannelOften()
 		channel, release := newChannel("r1")
 		By(fmt.Sprintf("creating a Plan at %s that follows a channel, whose pods run until they are told to finish", stamp(time.Now())))
 		plan := createPlan(newChannelPlan("rounds-abandoned-", channel))
@@ -654,7 +658,46 @@ var _ = Describe("Plan Window", Label("window"), func() {
 
 		By("the round for r2 covers every node; the mark for r1 no longer means anything")
 		finishUntilCompleteOn(plan, "r2", 8*time.Minute)
-		Expect(completedRounds(plan)).To(Equal([]string{"r2"}), "no other node should have been upgraded to r1")
+		Expect(completedRounds(plan)).To(Equal([]string{"r2"}))
+		started, err := planEvents(plan, "SyncJob")()
+		Expect(err).ToNot(HaveOccurred())
+		var onR1 []string
+		for _, event := range started {
+			if strings.Contains(event.Message, "version r1 ") {
+				onR1 = append(onR1, event.Message)
+			}
+		}
+		Expect(onR1).To(HaveLen(1), "no other node should have been started on r1")
+	})
+
+	It("keeps a newer channel version waiting for a person when a node has failed", Label("rounds"), func() {
+		pollChannelOften()
+		channel, release := newChannel("r1")
+		By(fmt.Sprintf("creating a Plan at %s that follows a channel, whose first Job fails on its deadline", stamp(time.Now())))
+		spec := newChannelPlan("rounds-failed-", channel)
+		spec.Spec.JobActiveDeadlineSecs = ptr.To(int64(15))
+		plan := createPlan(spec)
+		first := waitForJobs(plan, 1, time.Minute, "no Job was created")[0]
+		Eventually(e2e.GetPlan).WithArguments(plan.Name, metav1.GetOptions{}).WithTimeout(2*time.Minute).WithPolling(2*time.Second).
+			Should(WithTransform(complete.GetReason, Equal("JobFailed")), "Job %s should fail on its deadline", first.Name)
+
+		By(fmt.Sprintf("releasing r2 at %s: unlike a version set by hand, it does not get the failed node going", stamp(time.Now())))
+		release("r2")
+		Consistently(latestVersion(plan)).WithTimeout(channelPoll+30*time.Second).WithPolling(2*time.Second).
+			Should(Equal("r1"), "a channel version should wait while a node has failed")
+		failed, err := e2e.GetPlan(plan.Name, metav1.GetOptions{})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(resolved.GetMessage(failed)).To(Equal("Version r2 waits until the round for version r1 is complete"))
+
+		By(fmt.Sprintf("abandoning the round at %s, which a person does after looking at the node", stamp(time.Now())))
+		updatePlan(plan, func(p *upgradeapiv1.Plan) {
+			p.Annotations = map[string]string{upgradeplan.AnnotationAbandonRound: "r1"}
+			p.Spec.JobActiveDeadlineSecs = ptr.To(int64(600))
+		})
+		Eventually(latestVersion(plan)).WithTimeout(3*time.Minute).WithPolling(2*time.Second).
+			Should(Equal("r2"), "r2 should be adopted once the round is abandoned")
+		finishUntilCompleteOn(plan, "r2", 8*time.Minute)
+		Expect(completedRounds(plan)).To(Equal([]string{"r2"}))
 	})
 
 	It("rolls through every node without waiting when no window is set", Label("no-window"), func() {
