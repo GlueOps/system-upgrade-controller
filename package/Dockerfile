@@ -1,4 +1,4 @@
-ARG BCI=registry.suse.com/bci/bci-base:16.1
+ARG BCI=registry.suse.com/bci/bci-base:16.1@sha256:78b251b18006a8c8ea18eb9b9bb245084e4b381aa1a115fcac653453bf7d6de6
 ARG GOLANG=registry.suse.com/rancher/appco-go:1.26
 
 FROM --platform=$BUILDPLATFORM ${GOLANG} AS build-base
