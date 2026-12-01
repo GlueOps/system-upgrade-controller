@@ -65,7 +65,7 @@ Two things are published, both by release tag `<upstream tag>-glueops.<N>`:
 | `charts/glueops-system-upgrade-controller/files/os-patch/` | GlueKube OS patching: the scripts for the `os-patch-scripts` Secret (checksums in `SHA256SUMS`) and the alerts |
 | `charts/glueops-system-upgrade-controller/examples/os-patch-values.yaml` | the values GlueOps deploys with; `os-patch-rendered.yaml` beside it records what they render, and CI fails if that changes (`scripts/chart rendered` rewrites it) |
 | `scripts/chart` | checks, packages, pushes and pulls the chart. Holds the helm pin |
-| `.github/workflows/test.yml`, `image.yml`, `dev-image.yml` | the only workflows; upstream's are deleted |
+| `.github/workflows/test.yml`, `image.yml`, `dev-image.yml`, `cleanup.yml` | the only workflows; upstream's are deleted |
 
 ## Build and test
 
@@ -140,8 +140,14 @@ fails, make the package public in its settings on GitHub and re-run that job.
 
 `dev-image.yml` pushes `ghcr.io/glueops/system-upgrade-controller:sha-<full commit>` for every commit
 pushed to a branch of this repository, and the chart at version `0.0.0-sha-<full commit>` that installs
-it, without waiting for the tests, so a branch can be tried on a cluster. They are not releases and are
-never cleaned up automatically.
+it, without waiting for the tests, so a branch can be tried on a cluster. They are not releases.
+
+`cleanup.yml` deletes those test builds once they are 5 days old, every day: image tags `sha-*` and
+chart versions `0.0.0-sha-*`, and nothing else (`*-glueops.*` is excluded outright). On a pull request
+that changes the workflow it only logs what it would delete; `gh workflow run cleanup.yml --repo
+GlueOps/system-upgrade-controller -f dry-run=true` does the same on demand. Deleting needs each package
+to give this repository the Admin role in its settings ("Manage Actions access"). The run log lists the
+ID of every deleted version, which GitHub can restore for 30 days.
 
 To cut a release (N + 1 on the current upstream tag) once the change is merged to `main`:
 
@@ -186,7 +192,7 @@ git merge --no-ff "$NEW"
   side for everything the fork does not own (see the repo map), including `go.mod`, `go.sum` and
   `charts/system-upgrade-controller/`. Nothing upstream should touch `charts/glueops-system-upgrade-controller/`.
 - e. Re-review `.github/workflows`: delete any workflow the merge brought back or added; only
-  `test.yml`, `image.yml` and `dev-image.yml` may exist (CI checks this). Workflows on the fork's
+  `test.yml`, `image.yml`, `dev-image.yml` and `cleanup.yml` may exist (CI checks this). Workflows on the fork's
   `master` branch are disabled in the repository's Actions settings; if upstream added one, disable it
   there too (`gh workflow disable <file> --repo GlueOps/system-upgrade-controller`). Never push upstream's tags or `master` to the fork.
 - f. Set `UPSTREAM_TAG := $NEW` in `GNUmakefile`. Check `git merge-base --is-ancestor "$NEW" HEAD`
@@ -212,7 +218,7 @@ Resync report checklist:
 - [ ] Upstream window logic unchanged (regression worker still passes)
 - [ ] go.mod, go.sum and charts/system-upgrade-controller (if present) identical to the upstream tag
 - [ ] Chart check passes (default render equals upstream's manifests)
-- [ ] .github/workflows holds only test.yml, image.yml and dev-image.yml; new upstream workflows disabled on master
+- [ ] .github/workflows holds only test.yml, image.yml, dev-image.yml and cleanup.yml; new upstream workflows disabled on master
 - [ ] UPSTREAM_TAG updated in GNUmakefile
 - [ ] make fork-check and make e2e-k3d pass (paste the summary table; note any known-flake re-run)
 - [ ] Tag <tag>-glueops.1 pushed from main; image workflow green; digest: ...
@@ -247,6 +253,8 @@ Resync report checklist:
   GlueOps/old-system-upgrade-controller at `a6a938f`, which is what was deployed, so moving a cluster to
   the chart starts no round. `window.sh` is redundant with the patched controller but stays until it is
   removed on purpose. The runbook the alerts point to and the example Plans are still in that repo.
+- Test builds (`sha-*` images, `0.0.0-sha-*` charts) are deleted after 5 days by `cleanup.yml`, using
+  dataaxiom/ghcr-cleanup-action pinned by commit. Do not widen its tag patterns: releases must never match.
 - Every pushed branch commit also gets an untested chart, version `0.0.0-sha-<full commit>`, which
   installs that commit's image. The `0.0.0-` prefix keeps it below every release.
 - A tag ruleset on `v*-glueops.*` (restrict creation, block update and deletion) is recommended but not

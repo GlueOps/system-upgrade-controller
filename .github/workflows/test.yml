@@ -27,7 +27,7 @@ jobs:
 
       # a resync can bring back upstream workflows that publish releases, charts or images
       - name: Only the fork's workflows exist
-        run: test "$(echo .github/workflows/*)" = ".github/workflows/dev-image.yml .github/workflows/image.yml .github/workflows/test.yml"
+        run: test "$(echo .github/workflows/*)" = ".github/workflows/cleanup.yml .github/workflows/dev-image.yml .github/workflows/image.yml .github/workflows/test.yml"
 
       - name: Lint, unit tests and image build
         run: make fork-check

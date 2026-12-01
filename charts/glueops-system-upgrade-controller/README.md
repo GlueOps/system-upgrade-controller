@@ -16,7 +16,7 @@ helm install system-upgrade oci://ghcr.io/glueops/system-upgrade-controller/syst
   install without `--version`, or with a plain range, finds nothing.
 - The chart installs the image of the same release unless `image.*` says otherwise.
 - To try a branch, every pushed commit has an untested chart at `--version 0.0.0-sha-<full commit>`,
-  which installs that commit's image.
+  which installs that commit's image. Both are deleted after 5 days.
 - The namespace must allow privileged pods. Where pod security is enforced:
   `kubectl label namespace system-upgrade pod-security.kubernetes.io/enforce=privileged`
 - One release per cluster: the ClusterRoles and their bindings have fixed names.
