@@ -23,13 +23,13 @@ const (
 
 // FilterNodesForWindow applies the Plan's time window as a per-node start gate.
 // Inside the window, or when no window is set, every selected node is kept.
-// Outside it, only nodes whose hostname is already in applying are kept, so that
+// Outside it, or when the Plan is paused, only nodes whose hostname is already in applying are kept, so that
 // in-progress nodes can finish (or retry) but no new node is started.
-func FilterNodesForWindow(window *upgradeapiv1.TimeWindowSpec, applying []string, selected []*corev1.Node, now time.Time) ([]*corev1.Node, WindowDecision) {
+func FilterNodesForWindow(window *upgradeapiv1.TimeWindowSpec, paused bool, applying []string, selected []*corev1.Node, now time.Time) ([]*corev1.Node, WindowDecision) {
 	if len(selected) == 0 {
 		return nil, WindowComplete
 	}
-	if window == nil || window.Contains(now) {
+	if !paused && (window == nil || window.Contains(now)) {
 		return selected, WindowProceed
 	}
 	var kept []*corev1.Node

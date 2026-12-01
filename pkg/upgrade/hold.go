@@ -1,8 +1,10 @@
 package upgrade
 
 import (
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	upgradeapi "github.com/rancher/system-upgrade-controller/pkg/apis/upgrade.cattle.io"
 	upgradeapiv1 "github.com/rancher/system-upgrade-controller/pkg/apis/upgrade.cattle.io/v1"
@@ -61,4 +63,25 @@ func (ctl *Controller) nodesInProgress(obj *upgradeapiv1.Plan, jobs batchctlv1.J
 		return nil, err
 	}
 	return upgradeplan.NodesInProgress(obj, planJobs, allNodes), nil
+}
+
+var errStopped = errors.New("the Plan is marked with " + upgradeplan.AnnotationPause + " or " + upgradeplan.AnnotationAbandonRound)
+
+const (
+	channelTimeout     = 30 * time.Second
+	roundHeldMessageOf = "Version %s waits until the round for version %s is complete"
+)
+
+// holdRound reports whether the version just resolved from the Plan's channel has to wait: see
+// upgradeplan.AdoptChannelVersion. The Plan says so once for each version it holds.
+func (ctl *Controller) holdRound(obj *upgradeapiv1.Plan, latest string) bool {
+	if upgradeplan.AdoptChannelVersion(obj, latest, complete.IsTrue(obj)) {
+		return false
+	}
+	message := fmt.Sprintf(roundHeldMessageOf, latest, obj.Status.LatestVersion)
+	if resolved.GetMessage(obj) != message {
+		ctl.recorder.Event(obj, corev1.EventTypeNormal, "Held", message)
+		resolved.Message(obj, message)
+	}
+	return true
 }

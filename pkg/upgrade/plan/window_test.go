@@ -43,7 +43,13 @@ var _ = Describe("FilterNodesForWindow", func() {
 
 	DescribeTable("gates node starts on the window",
 		func(window *upgradeapiv1.TimeWindowSpec, now time.Time, applying, selected, wantKept []string, wantDecision upgradeplan.WindowDecision) {
-			kept, decision := upgradeplan.FilterNodesForWindow(window, applying, nodes(selected...), now)
+			// a paused Plan is gated like one outside its window, wherever the clock is
+			if window != nil && !window.Contains(now) {
+				kept, decision := upgradeplan.FilterNodesForWindow(nil, true, applying, nodes(selected...), now)
+				Expect(decision).To(Equal(wantDecision))
+				Expect(names(kept)).To(Equal(wantKept))
+			}
+			kept, decision := upgradeplan.FilterNodesForWindow(window, false, applying, nodes(selected...), now)
 			Expect(decision).To(Equal(wantDecision))
 			Expect(names(kept)).To(Equal(wantKept))
 		},
@@ -99,7 +105,7 @@ var _ = Describe("FilterNodesForWindow", func() {
 			Name:   "node-1.example.com",
 			Labels: map[string]string{corev1.LabelHostname: "node-1"},
 		}}
-		kept, decision := upgradeplan.FilterNodesForWindow(utcWindow, []string{"node-1"}, []*corev1.Node{node}, outside)
+		kept, decision := upgradeplan.FilterNodesForWindow(utcWindow, false, []string{"node-1"}, []*corev1.Node{node}, outside)
 		Expect(decision).To(Equal(upgradeplan.WindowProceed))
 		Expect(kept).To(ConsistOf(node))
 	})

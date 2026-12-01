@@ -36,13 +36,14 @@ START=${START:-$(date +%s)}
 export RUN_ID START
 
 # worker name = cluster name suffix = Ginkgo label of the specs it runs
-WORKERS=(per-node-gate no-window version-guard held-back failure-retry start-gate upstream regression regression-guard)
+WORKERS=(rounds per-node-gate no-window version-guard held-back failure-retry start-gate upstream regression regression-guard regression-round)
 
 worker-filter() {
     case "$1" in
         upstream) echo '!window' ;;
         regression) echo 'per-node-gate' ;;
         regression-guard) echo 'guard-running' ;;
+        regression-round) echo 'round-held' ;;
         *) echo "$1" ;;
     esac
 }
@@ -53,6 +54,7 @@ regression-marker() {
     case "$1" in
         regression) echo "REGRESSION: a Job was created after the window closed" ;;
         regression-guard) echo "REGRESSION: a new version was adopted while a Job was upgrading a node" ;;
+        regression-round) echo "REGRESSION: a channel version was adopted before the round was complete" ;;
     esac
 }
 

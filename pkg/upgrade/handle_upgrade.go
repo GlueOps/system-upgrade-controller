@@ -102,7 +102,10 @@ func (ctl *Controller) handlePlans(ctx context.Context) error {
 				}
 			}
 			// no static version, poll the channel to get latest version
-			latest, err := upgradeplan.ResolveChannel(ctx, obj.Spec.Channel, obj.Status.LatestVersion, ctl.clusterID)
+			// upstream sets no timeout, and a channel that never answers would stop the Plan for good
+			channelCtx, cancel := context.WithTimeout(ctx, channelTimeout)
+			latest, err := upgradeplan.ResolveChannel(channelCtx, obj.Spec.Channel, obj.Status.LatestVersion, ctl.clusterID)
+			cancel()
 			if err != nil {
 				if !resolved.IsFalse(obj) {
 					recorder.Eventf(obj, corev1.EventTypeWarning, "ResolveFailed", "Failed to resolve latest version from Spec.Channel: %v", err)
@@ -110,6 +113,10 @@ func (ctl *Controller) handlePlans(ctx context.Context) error {
 				return status, err
 			}
 			latest = upgradeplan.MungeVersion(latest)
+			// A round stays on one version: a new one from the channel waits for the round to complete.
+			if ctl.holdRound(obj, latest) {
+				return upgradeplan.DigestStatus(obj, secretsCache)
+			}
 			if !resolved.IsTrue(obj) || obj.Status.LatestVersion != latest {
 				// Version has changed, set complete to false and emit event
 				recorder.Eventf(obj, corev1.EventTypeNormal, "Resolved", "Resolved latest version from Spec.Channel: %s", latest)
@@ -148,7 +155,17 @@ func (ctl *Controller) handlePlans(ctx context.Context) error {
 			// Spec.Window is a per-node start gate: outside the window only nodes that are already
 			// in Status.Applying keep their Jobs, so they can finish (or retry), and no new node is started.
 			selectedCount := len(concurrentNodes)
-			concurrentNodes, decision := upgradeplan.FilterNodesForWindow(obj.Spec.Window, obj.Status.Applying, concurrentNodes, time.Now())
+			// A person can stop a Plan from starting nodes, in the same way: see upgradeplan.Stopped.
+			stopped := upgradeplan.Stopped(obj)
+			concurrentNodes, decision := upgradeplan.FilterNodesForWindow(obj.Spec.Window, stopped != "", obj.Status.Applying, concurrentNodes, time.Now())
+			if decision == upgradeplan.WindowWait && stopped != "" {
+				if complete.GetReason(obj) != stopped {
+					recorder.Eventf(obj, corev1.EventTypeNormal, stopped, "No Node is started for version %s: %v", obj.Status.LatestVersion, errStopped)
+				}
+				obj.Status.Applying = nil
+				complete.SetError(obj, stopped, errStopped)
+				return nil, obj.Status, nil
+			}
 			if decision == upgradeplan.WindowWait {
 				// Nodes are waiting to start; enqueue the plan to check again in a minute
 				// to see if we're within the window yet.
