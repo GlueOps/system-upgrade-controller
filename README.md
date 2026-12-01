@@ -21,6 +21,9 @@ upstream's, so existing Plans need no changes.
 The round rule applies to Plans with a `spec.channel`. A `spec.version` or Secret changed by hand is
 only held while a node is being upgraded.
 
+GlueOps' OS patching runs on these rules: its runbook is
+[OS-PATCHING.md](charts/glueops-system-upgrade-controller/OS-PATCHING.md).
+
 ### Pause a Plan or abandon a round
 
 With both, a node that is being upgraded finishes first.
@@ -66,8 +69,6 @@ alone, also when the Job is deleted.
 - **What is waiting.** A held version shows as a `Held` event and in the Plan's `LatestResolved`
   condition. For a channel it shows only between nodes: while a node is being upgraded the channel is
   not asked.
-- **Letting a held change through sooner.** Delete the node's Job. The Plan is checked again within a
-  minute.
 - **`ResolveFailed`: "Ignoring what Spec.Channel resolved to".** The channel did not answer with a
   version, for example because the repository has no release yet or was renamed. Fix the channel URL or
   publish a release.
@@ -79,7 +80,8 @@ alone, also when the Job is deleted.
   upgraded again. With `concurrency` above 1 there is rarely such a gap, so the change usually waits
   until the round is done.
 - A Job that neither finishes nor fails holds the Plan's version until its deadline, or for ever
-  without one. Delete it.
+  without one. Deleting the Job lets a `spec.version` or Secret change through within a minute, but it
+  kills the Job's pod, whatever it is doing on the node.
 - The hold does not protect a running Job from other changes: editing other Plan fields, disabling or
   relabelling its node, deleting the Plan, or restarting the controller with changed settings.
 - An abandoned round with no newer version in the channel stays stopped until one appears or the

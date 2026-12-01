@@ -171,7 +171,8 @@ var _ = Describe("Plan Window", Label("window"), func() {
 	createPlan := func(plan *upgradeapiv1.Plan) *upgradeapiv1.Plan {
 		created, err := e2e.CreatePlan(plan)
 		Expect(err).ToNot(HaveOccurred())
-		created, err = e2e.WaitForPlanCondition(created.Name, resolved, 30*time.Second)
+		// two minutes: the round specs create their Plan right after restarting the controller
+		created, err = e2e.WaitForPlanCondition(created.Name, resolved, 2*time.Minute)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(resolved.IsTrue(created)).To(BeTrue())
 		Expect(created.Status.LatestHash).ToNot(BeEmpty())
@@ -619,10 +620,14 @@ var _ = Describe("Plan Window", Label("window"), func() {
 		By(fmt.Sprintf("releasing r2 at %s with one node in progress, pausing the Plan and finishing that node", stamp(time.Now())))
 		release("r2")
 		annotate(plan, upgradeplan.AnnotationPause, "true")
-		finish(plan, first)
-		// This is the assertion that fails on unmodified upstream, which adopts r2 the next time it asks the channel.
-		Consistently(latestVersion(plan)).WithTimeout(channelPoll+30*time.Second).WithPolling(2*time.Second).
+		// This is the assertion that fails on unmodified upstream, which adopts r2 the next time it asks the
+		// channel. The node is finished from inside it, so that upstream fails here however slow the pod is.
+		Consistently(func() (string, error) {
+			_ = tellToFinish(plan, first)
+			return latestVersion(plan)()
+		}).WithTimeout(channelPoll+30*time.Second).WithPolling(2*time.Second).
 			Should(Equal("r1"), "REGRESSION: a channel version was adopted before the round was complete")
+		waitForJobComplete(plan, first.Name, time.Minute)
 
 		paused, err := e2e.GetPlan(plan.Name, metav1.GetOptions{})
 		Expect(err).ToNot(HaveOccurred())

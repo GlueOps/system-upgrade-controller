@@ -21,13 +21,76 @@ drained. Then apt runs on the host, and the node reboots whenever apt changed an
 | [examples/os-patch-plans.yaml](examples/os-patch-plans.yaml) | The two Plans (control-plane nodes and workers) with a cluster's settings: channel, patch mode, holds, window, wait timeout. | `kubectl apply`, per cluster |
 | the release channel | A public GitHub repository. Each Plan's `spec.channel` is its `releases/latest` link, and a release there starts a round. | whoever publishes releases |
 
+**Whoever can publish a release in the channel repository can make every cluster that follows it
+drain and reboot its nodes.** Keep write access to it to the few people who start rounds, and give no
+workflow or token `contents: write` there unless it is meant to start rounds. Branch protection does
+not cover releases. The controller sends the cluster's ID and its current version with each request,
+which GitHub sees.
+
 ## Install
 
 1. Create the channel repository's first release **before** any Plan points at it. Until a release
    exists a Plan does nothing and reports `ResolveFailed`.
 2. Install the chart with `examples/os-patch-values.yaml` (see the [chart README](README.md)).
-3. Copy `examples/os-patch-plans.yaml`, edit the fields marked "cluster", and `kubectl apply -f` it.
-   The first round starts at the Plans' next window.
+3. Copy `examples/os-patch-plans.yaml`, edit the fields marked "cluster" (the channel is there twice,
+   once per Plan), and `kubectl apply -f` it. The first round starts at the Plans' next window, or
+   within seconds if a window is open.
+
+A cluster that already has these Plans with a fixed `spec.version` is patched again when they switch
+to a channel, unless the channel's newest release has exactly that version as its tag.
+
+## When a Job fails
+
+A Job fails when a step keeps failing (`SYSTEM_UPGRADE_JOB_BACKOFF_LIMIT`, 3 in the example values), when a worker
+still has blocking pods after `WAIT_TIMEOUT_HOURS`, or when it hits `jobActiveDeadlineSecs`. Then:
+
+- the node **stays cordoned** (a control-plane node that failed its etcd check was never cordoned),
+- the Plan **stops**: no other node of that Plan is patched until this one is dealt with,
+- if it failed after taking the lock (drain or upgrade), **the other Plan stops too**,
+- a newer release **waits**: the round is not complete,
+- the node is **not retried** while the failed Job exists, unless the scripts change. The Job and
+  its pod logs are kept for 7 days; after that the alert clears by itself and the node is retried at the next change to the Plan.
+
+If the other Plan has stopped too, its Job's `prepare` log says it is waiting for the lock.
+
+Alerts: `OSPatchJobFailed` and `OSPatchNodeCordonedTooLong` (`osPatch.prometheusRule.enabled`).
+Nothing alerts on a Plan that is paused, abandoned or simply not finishing: look at the Plans when a
+round seems late.
+
+1. **Find it and read the logs.** The steps are the init containers `prepare` and `drain`, then
+   the `upgrade` container (the apt script).
+   ```sh
+   kubectl -n $NS get jobs
+   kubectl -n $NS logs job/<job> --all-containers --prefix
+   ```
+   Usual causes: pods still running after the wait (`prepare`), a window `window.sh` can't read,
+   such as a 12h time or an unknown time zone (`prepare`), too little time left before the Job
+   deadline (`prepare`, raise `jobActiveDeadlineSecs`), a PodDisruptionBudget blocking the drain
+   (`drain`), etcd or a control plane unhealthy (`prepare`), apt or the
+   network failing (`upgrade`). On the node, `/var/log/unattended-upgrades/` and `/var/log/apt/`.
+2. **Fix the cause**, then choose one:
+   - **Retry the node:** `kubectl -n $NS delete job <job>`, then
+     `kubectl -n $NS rollout restart deploy/system-upgrade-controller`. The Job is recreated within
+     seconds, even outside the window, and then waits in `prepare` for the window. (On a Plan that
+     was paused or abandoned since the failure, it is recreated at the next window instead.) After a
+     worker ran out of `WAIT_TIMEOUT_HOURS`, deal with the blocking pods or raise it first, or the
+     retry fails at once. The worker wait
+     restarts from zero only if the Plan's hash changed (the deadline is kept in
+     `/var/lib/system-upgrade/wait-since-*` on the node).
+   - **Skip this node for now:** `kubectl label node <node> gluekube.io/os-patch=disabled`,
+     `kubectl uncordon <node>`, and `kubectl -n $NS delete job <job>`. The Plan moves on to its next
+     node, the uncordon frees the lock for the other Plan, and deleting the Job stops the alert and
+     lets the node be patched once the label is removed.
+   - **Give up this round and go to a newer release:** publish one if the channel has none newer
+     than the Plan's version. Then set `abandon-round` on the Plan (see
+     [above](#pause-a-plan-or-abandon-a-round)), `kubectl uncordon <node>` to free the lock, and
+     `kubectl -n $NS delete job <job>` so the alert stops. The node is patched again in the new
+     round.
+3. Check the node ends up uncordoned and labelled `plan.upgrade.cattle.io/<plan>=<hash>`.
+
+**A node that does not come back from its reboot** fails nothing: its Job neither finishes nor fails,
+it keeps the lock, both Plans stop, and no alert fires for 9 days. Repair the node, or delete the
+Node object, which frees the lock and removes the Job.
 
 ## Day to day
 
@@ -36,24 +99,32 @@ drained. Then apt runs on the host, and the node reboots whenever apt changed an
   that follows the channel notices within 15 minutes and starts at its next window.
 - **A release published while a round is running** waits until that round is complete on the cluster.
   Of several published meanwhile, only the newest gets a round.
-- **A bad release:** publish a newer one. Clusters that have not started a node take the newer one
-  instead (publish at least 15 minutes before their window). A cluster that already started finishes
-  its round first, unless you [abandon it](#pause-a-plan-or-abandon-a-round).
+- **Stop a round:** [pause](#pause-a-plan-or-abandon-a-round) both Plans on each cluster. A release
+  is only a signal, so publishing a newer one does not undo anything: a cluster that has not started
+  a node runs one round instead of two, and a cluster that has started finishes its round first.
 - **Never delete a release** to stop a round: clusters carry on, and the release before it then gets
   a round of its own.
 - **A round also starts** when the scripts Secret changes (a chart version with changed scripts) or
-  `serviceAccountName` changes. Such a change waits only for the node that is being patched.
-- **Change a Plan setting** (`PATCH_MODE`, `HOLD_PACKAGES`, the window, drain, ...): it applies to
-  nodes patched from then on; nodes already done keep what they got. Do it **between Jobs**: editing
-  these fields, or deleting the Plan, while one of its Jobs runs makes the controller delete and
-  recreate the Job, killing its pod, possibly in the middle of apt. Pause the Plan, wait until
-  `APPLYING` is empty, edit, then take the pause off:
+  `serviceAccountName` changes. Such a change waits at least for the node that is being patched, and
+  can wait until the round is done.
+- **Change the window:** just edit it. It does not touch a running Job, and a node that is already
+  waiting picks it up.
+- **Change another Plan setting** (`PATCH_MODE`, `HOLD_PACKAGES`, drain, ...): it applies to nodes
+  patched from then on; nodes already done keep what they got. Editing these fields, or deleting the
+  Plan, while one of its Jobs runs makes the controller delete and recreate the Job, killing its pod.
+  That is harmless while the pod is still waiting in `prepare` (a worker keeps its place in the 40h
+  wait), and dangerous in the middle of apt. So either check what the Job is doing first
+  (`kubectl -n $NS logs job/<job> --all-containers --prefix --tail=20`), or pause the Plan, wait
+  until `APPLYING` is empty, edit, and take the pause off. A worker that is cordoned and waiting for
+  Job pods counts as in progress, so that can take until its drain window:
   ```sh
   kubectl -n $NS get plans -o custom-columns=NAME:.metadata.name,APPLYING:.status.applying
   ```
 - **Skip a node:** `kubectl label node <node> gluekube.io/os-patch=disabled`. Remove the label to
-  include it again. If the node is in `APPLYING`, this kills its Job too and leaves the node
-  cordoned: `kubectl uncordon <node>` afterwards.
+  include it again: it is then patched at the Plan's next window. If the node is in `APPLYING`, the
+  label does not stop its Job, which would carry on and drain the node later. While the Job is still
+  waiting in `prepare`, delete it (`kubectl -n $NS delete job <job>`) and then `kubectl uncordon
+  <node>`. Once it is draining or patching, let it finish.
 - **Make a worker wait for a non-Job pod too:** label the pod `gluekube.io/drain-blocking=true`.
 - **See where a Plan is:**
   ```sh
@@ -73,8 +144,11 @@ kubectl -n $NS annotate plan <plan> --overwrite glueops.upgrade.cattle.io/abando
   kubectl -n $NS get plan <plan> -o jsonpath='{.status.latestVersion}')"
 ```
 
-Do it on both Plans. Abandoning takes effect up to 15 minutes later, and the new round then covers
-every node, the ones already done included. If the Plans are managed from Git, put the annotation
+Do it on both Plans. A pause waits for the node in progress, and a worker that is cordoned and waiting
+for its Job pods is in progress. Abandon only when the channel has a newer release than the Plan's
+version: without one the Plan stays stopped, with nothing patched and no alert. Abandoning takes
+effect up to 15 minutes later, and the new round then covers every node, the ones already done
+included; a worker's 40h wait starts again. If the Plans are managed from Git, put the annotation
 there. The [fork's README](../../README.md#glueops-fork) has the details and the limits.
 
 ## The window
@@ -130,44 +204,23 @@ touching the node, rather than being killed in the middle of apt.
   workers), see [The window](#the-window).
 - **Uninstall:** see the [chart README](README.md#gluekube-os-patching).
 
-## When a Job fails
+## Why is nothing happening?
 
-A Job fails when a step keeps failing (`SYSTEM_UPGRADE_JOB_BACKOFF_LIMIT`, 3 in the example values), when a worker
-still has blocking pods after `WAIT_TIMEOUT_HOURS`, or when it hits `jobActiveDeadlineSecs`. Then:
+```sh
+kubectl -n $NS get plan <plan> -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+kubectl -n $NS get events --field-selector involvedObject.name=<plan>
+kubectl get nodes -L plan.upgrade.cattle.io/<plan>     # nodes done carry the Plan's status.latestHash
+curl -sI <channel URL> | grep -i '^location'           # what the channel answers: .../releases/tag/<release>
+```
 
-- the node **stays cordoned**,
-- the Plan **stops**: no other node of that Plan is patched until this one is dealt with,
-- if it failed after taking the lock (drain or upgrade), **the other Plan stops too**,
-- a newer release **waits**: the round is not complete,
-- the node is **not retried** while the failed Job exists. The Job and its pod logs are kept for 7
-  days.
+| `Complete` reason | Meaning |
+|---|---|
+| `Complete` | Every node is on the Plan's version. Nothing happens until a new release. |
+| `Waiting` | Nodes are left, and the window is closed. |
+| `SyncJob` | A node is in progress: see `status.applying` and its Job. |
+| `Paused`, `Abandoned` | Someone stopped the Plan with an annotation. |
+| `JobFailed` | See [When a Job fails](#when-a-job-fails). |
+| `NotReady` | The Plan has no version: look at `LatestResolved`. |
 
-Alerts: `OSPatchJobFailed` and `OSPatchNodeCordonedTooLong` (`osPatch.prometheusRule.enabled`).
-Nothing alerts on a Plan that is paused, abandoned or simply not finishing: look at the Plans when a
-round seems late.
-
-1. **Find it and read the logs.** The steps are the init containers `prepare` and `drain`, then
-   the `upgrade` container (the apt script).
-   ```sh
-   kubectl -n $NS get jobs
-   kubectl -n $NS logs job/<job> --all-containers --prefix
-   ```
-   Usual causes: pods still running after the wait (`prepare`), a window `window.sh` can't read,
-   such as a 12h time or an unknown time zone (`prepare`), too little time left before the Job
-   deadline (`prepare`, raise `jobActiveDeadlineSecs`), a PodDisruptionBudget blocking the drain
-   (`drain`), etcd or a control plane unhealthy (`prepare` on control-plane nodes), apt or the
-   network failing (`upgrade`). On the node, `/var/log/unattended-upgrades/` and `/var/log/apt/`.
-2. **Fix the cause**, then choose one:
-   - **Retry the node:** `kubectl -n $NS delete job <job>`, then
-     `kubectl -n $NS rollout restart deploy/system-upgrade-controller`. The Job is recreated within
-     seconds, even outside the window, and then waits in `prepare` for the window. The worker wait
-     restarts from zero only if the Plan's hash changed (the deadline is kept in
-     `/var/lib/system-upgrade/wait-since-*` on the node).
-   - **Skip this node for now:** `kubectl label node <node> gluekube.io/os-patch=disabled`, then
-     `kubectl uncordon <node>`. The Plan moves on to its next node, and the uncordon frees the lock
-     for the other Plan. Remove the label later to patch the node in a following round.
-   - **Give up this round and go to the newest release:** set `abandon-round` on the Plan (see
-     [above](#pause-a-plan-or-abandon-a-round)), `kubectl uncordon <node>` to free the lock, and
-     `kubectl -n $NS delete job <job>` so the alert stops. The node is patched again in the new
-     round.
-3. Check the node ends up uncordoned and labelled `plan.upgrade.cattle.io/<plan>=<hash>`.
+`LatestResolved` carries a message when a version is waiting (`Held` event) or when the channel did
+not answer with a release (`ResolveFailed` event: wrong URL, or a repository without releases).

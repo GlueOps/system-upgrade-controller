@@ -18,8 +18,8 @@ spec:
             summary: "OS patch Job {{ $labels.job_name }} failed"
             description: >-
               Its node is still cordoned and the Plan is stuck until someone acts.
-              See "When a Job fails" in
-              https://github.com/GlueOps/system-upgrade-controller/blob/main/charts/glueops-system-upgrade-controller/OS-PATCHING.md
+              See
+              https://github.com/GlueOps/system-upgrade-controller/blob/main/charts/glueops-system-upgrade-controller/OS-PATCHING.md#when-a-job-fails
 
         # Catches what the alert above can't: a Job deleted before anyone looked, or one still
         # waiting. A worker can be cordoned for WAIT_TIMEOUT_HOURS (40h), then until the next window
@@ -34,5 +34,5 @@ spec:
             summary: "Node {{ $labels.node }} has been cordoned for more than 9 days"
             description: >-
               Possibly left behind by a failed or deleted OS patch Job.
-              See "When a Job fails" in
-              https://github.com/GlueOps/system-upgrade-controller/blob/main/charts/glueops-system-upgrade-controller/OS-PATCHING.md
+              See
+              https://github.com/GlueOps/system-upgrade-controller/blob/main/charts/glueops-system-upgrade-controller/OS-PATCHING.md#when-a-job-fails

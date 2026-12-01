@@ -287,7 +287,7 @@ Resync report checklist:
 ## Decisions
 
 - Everything lands on `main` by PR; upstream comes in by merging a release tag, never by rebase.
-- The Waiting event text is upstream's and stays, although it now also appears mid-rollout.
+- The Waiting event text is upstream's and stays, although it also appears mid-rollout.
 - The `rounds` specs set `SYSTEM_UPGRADE_PLAN_POLLING_INTERVAL` to 61 seconds on their controller (it
   ignores a minute or less), so
   they do not wait 15 minutes each time the channel is asked. The owner agreed to this one exception

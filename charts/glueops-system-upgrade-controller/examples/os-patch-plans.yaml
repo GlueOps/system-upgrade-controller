@@ -5,14 +5,8 @@
 # os-patch-scripts Secret and its roles). How to run rounds, pause and deal with a failed Job:
 # OS-PATCHING.md next to the chart's README.
 #
-# A round (every selected node patched again) starts when the channel has a new release, and also
-# when the scripts Secret or serviceAccountName changes. Any other edit (PATCH_MODE, HOLD_PACKAGES,
-# window, drain, ...) only applies to nodes patched from then on.
-#
-# Don't edit or delete a Plan while one of its Jobs runs: the controller deletes and recreates the
-# Job, killing its pod, possibly in the middle of apt. Pause the Plan and wait until APPLYING is empty:
-#   kubectl -n glueops-core-system-upgrade-controller get plans \
-#     -o custom-columns=NAME:.metadata.name,APPLYING:.status.applying
+# Editing a Plan while one of its Jobs runs can kill that Job in the middle of apt: read "Day to
+# day" in OS-PATCHING.md first.
 ---
 # Control-plane nodes, one at a time, only while etcd and every control plane are healthy.
 apiVersion: upgrade.cattle.io/v1
@@ -35,8 +29,9 @@ spec:
   # cluster: can be lower when the window is open more often (max gap between windows + 8h).
   jobActiveDeadlineSecs: 691200
   postCompleteDelay: "3m"        # let a rebooted node settle before the next one starts
-  # cluster: the release channel. Publishing a release there starts a round; see OS-PATCHING.md.
-  channel: https://github.com/example-org/os-patch-channel/releases/latest
+  # cluster: the release channel, https://github.com/<org>/<repository>/releases/latest. Publishing a
+  # release there starts a round; see OS-PATCHING.md. The placeholder resolves nowhere, on purpose.
+  channel: https://example.invalid/set-the-channel/releases/latest
   tolerations:
     - operator: Exists
   serviceAccountName: glueops-core-system-upgrade-controller
@@ -88,8 +83,9 @@ spec:
   # 2 x (max gap between windows) + WAIT_TIMEOUT_HOURS + 8h.
   jobActiveDeadlineSecs: 1468800
   postCompleteDelay: "2m"
-  # cluster: the release channel. Publishing a release there starts a round; see OS-PATCHING.md.
-  channel: https://github.com/example-org/os-patch-channel/releases/latest
+  # cluster: the release channel, https://github.com/<org>/<repository>/releases/latest. Publishing a
+  # release there starts a round; see OS-PATCHING.md. The placeholder resolves nowhere, on purpose.
+  channel: https://example.invalid/set-the-channel/releases/latest
   tolerations:
     - operator: Exists
   serviceAccountName: glueops-core-system-upgrade-controller

@@ -76,7 +76,7 @@ leave the switch off, or the whole install or Argo CD sync fails.
 - The release must be in namespace `glueops-core-system-upgrade-controller`: the scripts, the alerts
   and the Plans name it. The render fails anywhere else.
 - [examples/os-patch-values.yaml](examples/os-patch-values.yaml) is the full set of values GlueOps
-  deploys with. With it the chart renders the same objects as the kustomize deployment it replaces:
+  deploys with. With it the chart renders the same objects as GlueOps' kustomize deployment:
   [examples/os-patch-rendered.yaml](examples/os-patch-rendered.yaml), which CI keeps in step.
 - **The Plans hash the Secret.** A chart version that changes any script starts a patch round on every
   node when a cluster upgrades to it. Pin the chart version per cluster and move clusters one at a time.
