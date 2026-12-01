@@ -136,6 +136,28 @@ func (ctl *Controller) handlePlans(ctx context.Context) error {
 				return objects, status, err
 			}
 
+			// Spec.Window is a per-node start gate: outside the window only nodes that are already
+			// in Status.Applying keep their Jobs, so they can finish (or retry), and no new node is started.
+			selectedCount := len(concurrentNodes)
+			concurrentNodes, decision := upgradeplan.FilterNodesForWindow(obj.Spec.Window, obj.Status.Applying, concurrentNodes, time.Now())
+			if decision == upgradeplan.WindowWait {
+				// Nodes are waiting to start; enqueue the plan to check again in a minute
+				// to see if we're within the window yet.
+				if complete.GetReason(obj) != "Waiting" {
+					recorder.Eventf(obj, corev1.EventTypeNormal, "Waiting", "Waiting for start of Spec.Window to sync Jobs for version %s. Hash: %s", obj.Status.LatestVersion, obj.Status.LatestHash)
+				}
+				plans.EnqueueAfter(obj.Namespace, obj.Name, time.Minute)
+				// No node is in progress any more. Forget the ones that finished, so that a new
+				// version resolved while waiting cannot restart them outside the window.
+				obj.Status.Applying = nil
+				complete.SetError(obj, "Waiting", ErrOutsideWindow)
+				return nil, obj.Status, nil
+			}
+			if len(concurrentNodes) < selectedCount {
+				// Some nodes are held back while others finish; check again in a minute as well.
+				plans.EnqueueAfter(obj.Namespace, obj.Name, time.Minute)
+			}
+
 			// Create an upgrade job for each node, and add the node name to Status.Applying
 			// Note that this initially creates paused jobs, and then on a second pass once
 			// the node has been added to Status.Applying the job parallelism is patched to 1
@@ -155,20 +177,6 @@ func (ctl *Controller) handlePlans(ctx context.Context) error {
 			}
 
 			if len(concurrentNodeNames) > 0 {
-				// Don't start creating Jobs for the Plan if we're outside the window; just
-				// enqueue the plan to check again in a minute to see if we're within the window yet.
-				// The Plan is allowed to continue processing as long as there are nodes in progress.
-				if window := obj.Spec.Window; window != nil {
-					if len(obj.Status.Applying) == 0 && !window.Contains(time.Now()) {
-						if complete.GetReason(obj) != "Waiting" {
-							recorder.Eventf(obj, corev1.EventTypeNormal, "Waiting", "Waiting for start of Spec.Window to sync Jobs for version %s. Hash: %s", obj.Status.LatestVersion, obj.Status.LatestHash)
-						}
-						plans.EnqueueAfter(obj.Namespace, obj.Name, time.Minute)
-						complete.SetError(obj, "Waiting", ErrOutsideWindow)
-						return nil, status, nil
-					}
-				}
-
 				// If the node list has changed, update Applying status with new node list and emit an event
 				if !slices.Equal(obj.Status.Applying, concurrentNodeNames) {
 					recorder.Eventf(obj, corev1.EventTypeNormal, "SyncJob", "Jobs synced for version %s on Nodes %s. Hash: %s",
