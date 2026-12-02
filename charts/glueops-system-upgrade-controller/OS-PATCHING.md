@@ -76,7 +76,7 @@ round seems late.
    such as a 12h time or an unknown time zone (`prepare`), too little time left before the Job
    deadline (`prepare`, raise `jobActiveDeadlineSecs`), a PodDisruptionBudget blocking the drain
    (`drain`), etcd or a control plane unhealthy (`prepare`), apt or the
-   network failing (`upgrade`). On the node, `/var/log/unattended-upgrades/` and `/var/log/apt/`.
+   network failing (`upgrade`). On the node, `/var/log/apt/` and `/var/log/dpkg.log` (and `/var/log/unattended-upgrades/` with `PATCH_MODE=security`).
 2. **Fix the cause**, then choose one:
    - **Retry the node:** `kubectl -n $NS delete job <job>`, then
      `kubectl -n $NS rollout restart deploy/system-upgrade-controller`. The Job is recreated within

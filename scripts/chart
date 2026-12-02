@@ -234,6 +234,17 @@ If it is intended, update SHA256SUMS in the same commit and say so in the PR."
     expect "the alerts keep Prometheus' own templating" '{{ $labels.job_name }}' "${values[@]}"
     expect "the alerts can be left out" "name: os-patch-lock" "${values[@]}" --set osPatch.prometheusRule.enabled=false
     ! grep -q PrometheusRule "${OUT}/check/case.yaml" || die "osPatch.prometheusRule.enabled=false should render no PrometheusRule"
+    # a dist-upgrade takes whatever is not held, and upgrade.sh does not hold these itself
+    local plans="${CHART}/examples/os-patch-plans.yaml" holds held
+    holds=$(sed -n 's/^BASE_HOLDS="\(.*\)"$/\1/p' "${dir}/upgrade.sh")
+    [ -n "${holds}" ] || die "could not read BASE_HOLDS from upgrade.sh"
+    [ "$(grep -c '{name: PATCH_MODE, value: "full"}' "${plans}")" = 2 ] || die "both example Plans should set PATCH_MODE to full"
+    [ "$(grep -A1 -- '- name: HOLD_PACKAGES' "${plans}" | grep -c 'value: ')" = 2 ] || die "both example Plans should set HOLD_PACKAGES"
+    for script in ${holds}; do
+        held=$(grep -A1 -- '- name: HOLD_PACKAGES' "${plans}" | grep -c "[\" ]${script}[\" ]") || true
+        [ "${held}" = 2 ] || die "both example Plans should hold ${script}: with PATCH_MODE=full nothing else keeps it back"
+    done
+    echo "ok: the example Plans hold every package upgrade.sh protects"
     NAMESPACE=elsewhere expect "osPatch in another namespace" "name: os-patch-lock" --set osPatch.enabled=true
     NAMESPACE=elsewhere expect "the alerts follow the release's namespace" 'kube_job_status_failed{namespace="elsewhere", job_name=~"apply-.*"}' \
         --set osPatch.enabled=true --set osPatch.prometheusRule.enabled=true
