@@ -470,6 +470,25 @@ var _ = Describe("Plan Window", Label("window"), func() {
 		first := waitForJobs(plan, 1, time.Minute, "no Job was created")[0]
 		updatePlan(plan, func(p *upgradeapiv1.Plan) { p.Spec.Version = "3.18" })
 		Eventually(planEvents(plan, "Held")).WithTimeout(30*time.Second).Should(HaveLen(1), "the new version should be held")
+		// The controller applies the Plan's Jobs once more for the status write that reports the hold,
+		// and that would create a Job deleted before it again: wait until the Plan has stopped changing.
+		var seen string
+		var since time.Time
+		Eventually(func() (time.Duration, error) {
+			held, err := e2e.GetPlan(plan.Name, metav1.GetOptions{})
+			if err != nil {
+				return 0, err
+			}
+			if !strings.Contains(resolved.GetMessage(held), "Holding") {
+				seen = ""
+				return 0, nil
+			}
+			if held.ResourceVersion != seen {
+				seen, since = held.ResourceVersion, time.Now()
+			}
+			return time.Since(since), nil
+		}).WithTimeout(time.Minute).WithPolling(time.Second).Should(BeNumerically(">=", 5*time.Second),
+			"the Plan should report the hold and then stay unchanged")
 
 		By(fmt.Sprintf("deleting Job %s at %s: nothing is in progress any more", first.Name, stamp(time.Now())))
 		background := metav1.DeletePropagationBackground
