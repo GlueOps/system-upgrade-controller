@@ -103,7 +103,10 @@ round seems late.
      before the Job deadline (raise `jobActiveDeadlineSecs`).
    - `upgrade`: a package hold that could not be set, apt or the network failing, a repository
      that cannot be reached, a package that does not configure. On the node: `/var/log/apt/` and
-     `/var/log/dpkg.log`.
+     `/var/log/dpkg.log`. After a run that was killed in the middle of apt, the script repairs
+     most states itself (`apt-get --fix-broken install`); for one it cannot, the log names the
+     package: on the node, `dpkg --configure -a`, then `apt-get install --reinstall <package>`,
+     then retry.
 2. **Fix the cause**, then choose one:
    - **Retry the node:** `kubectl -n $NS delete job <job>`, then
      `kubectl -n $NS rollout restart deploy/system-upgrade-controller`. The Job is recreated within

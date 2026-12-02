@@ -11,7 +11,7 @@ setup() {
   # /t/fail/apt-get-<word> holds how many times the calls that contain that word fail
   stub apt-get '
 echo "apt-get env DEBIAN_FRONTEND=${DEBIAN_FRONTEND:-} NEEDRESTART_MODE=${NEEDRESTART_MODE:-}" >> /t/calls
-for w in update dist-upgrade autoremove; do case "$*" in *" $w"*)
+for w in update install dist-upgrade autoremove; do case "$*" in *" $w"*)
   f="/t/fail/apt-get-$w"; if [ -s "$f" ] && [ "$(cat "$f")" -gt 0 ]; then echo $(( $(cat "$f") - 1 )) > "$f"; exit 100; fi ;;
 esac; done; exit 0'
   stub apt-mark
@@ -53,10 +53,17 @@ for p in docker-ce docker-ce-cli docker-buildx-plugin docker-compose-plugin dock
 done
 
 echo "a step that keeps failing is tried RETRIES times, then fails the run"
-setup; echo 99 > "$T/fail/dpkg"; run RETRIES=10; rc=$?
+setup; echo 99 > "$T/fail/apt-get-update"; run RETRIES=10; rc=$?
 expect_fail "$rc" "fails"
-[ "$(grep -c '^dpkg ' "$T/calls")" = 10 ] && ok "after 10 tries" || bad "after 10 tries (got $(grep -c '^dpkg ' "$T/calls"))"
-expect_not_called '^apt-get' "and nothing is patched"
+[ "$(grep -c '^apt-get .* update$' "$T/calls")" = 10 ] && ok "after 10 tries" || bad "after 10 tries (got $(grep -c '^apt-get .* update$' "$T/calls"))"
+expect_not_called 'dist-upgrade' "and nothing is patched"
+
+echo "an interrupted earlier run that dpkg cannot finish is repaired by apt, not fatal"
+setup; echo 99 > "$T/fail/dpkg"; run RETRIES=2; rc=$?
+expect_rc "$rc" 0 "the run goes on"
+expect_called '^apt-get -y .*--fix-broken install$' "apt repairs"
+[ "$(grep -n -- '--fix-broken install$' "$T/calls" | head -1 | cut -d: -f1)" -lt "$(grep -n 'dist-upgrade$' "$T/calls" | head -1 | cut -d: -f1)" ] && ok "before the dist-upgrade" || bad "before the dist-upgrade"
+expect_called '^reboot' "and the node is patched and rebooted"
 
 echo "a hold that cannot be set stops the run before apt upgrades anything"
 setup; echo 99 > "$T/fail/apt-mark"; run RETRIES=2; rc=$?
@@ -70,7 +77,7 @@ setup; echo 2 > "$T/fail/apt-mark"; echo 1 > "$T/fail/dpkg"; run; rc=$?
 expect_rc "$rc" 0 "succeeds after retries"
 expect_called 'dist-upgrade' "goes on to the dist-upgrade"
 
-for step in update dist-upgrade autoremove; do
+for step in update install dist-upgrade autoremove; do
   echo "apt-get $step failing means no marker and no reboot"
   setup; echo 99 > "$T/fail/apt-get-$step"; run RETRIES=2; rc=$?
   expect_fail "$rc" "the run fails"

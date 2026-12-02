@@ -46,8 +46,11 @@ retry() {
 }
 
 # Finish anything an interrupted earlier run left half-configured. Without the force options a
-# changed config file asks a question nobody answers, and fails every time.
-retry dpkg --force-confold --force-confdef --configure -a
+# changed config file asks a question nobody answers, and fails every time. dpkg cannot finish
+# every such state (a half-installed package that another depends on): that is not fatal here,
+# apt repairs it below.
+retry dpkg --force-confold --force-confdef --configure -a ||
+  echo "dpkg could not configure everything: apt will try to repair it"
 
 # One line per match: a package installed for two architectures, or a pattern, gives several.
 installed() {
@@ -78,7 +81,9 @@ echo "$HOLD_PACKAGES$still_held" > "$STATE/client-holds"
 # apt-get update exits 0 with stale lists, and the node would be marked patched with nothing new.
 retry apt-get $APT -o APT::Update::Error-Mode=any update
 
-# Every pending update from every repository on the node, held packages apart.
+# Repair what an interrupted run left broken, then every pending update from every repository on
+# the node, held packages apart.
+retry apt-get -y $APT --fix-broken install
 retry apt-get -y $APT dist-upgrade
 retry apt-get -y $APT autoremove
 
