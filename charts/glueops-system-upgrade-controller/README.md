@@ -34,7 +34,7 @@ helm install system-upgrade oci://ghcr.io/glueops/system-upgrade-controller/syst
 | `namespace.create`, `namespace.labels`, `namespace.annotations` | `false`, the pod security label, none | See below |
 | `extraObjects` | none | More objects to deploy. A map is rendered exactly as written; a string is rendered as a template first |
 | `osPatch.enabled`, `osPatch.prometheusRule.enabled` | `false`, `false` | GlueKube OS patching, see below |
-| `osPatch.prometheusRule.cordonedFor` | `2d` | how long a node may stay cordoned before `OSPatchNodeCordonedTooLong` fires; keep it above the workers Plan's `drain.timeout` + 2h |
+| `osPatch.prometheusRule.cordonedFor` | `2d` | how long a node may stay cordoned before `OSPatchNodeCordonedTooLong` fires; keep it above the workers Plan's `DRAIN_CAP` + 3h |
 
 Pin by digest in production:
 

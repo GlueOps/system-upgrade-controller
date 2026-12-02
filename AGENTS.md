@@ -351,14 +351,18 @@ Resync report checklist:
   checks the list against the script's). `cri-tools` and `kubernetes-cni` are not listed: within a pkgs.k8s.io
   minor repository they only get small bumps, and kubeadm's own instructions do not hold them either.
 - The example workers Plan does not wait for Job pods before the drain (owner's choice, 2026-12-02): it
-  runs `check-etcd.sh` like the control-plane Plan. Long-running work gets a hard cap instead,
-  `drain.gracePeriod` (24h, per cluster), with `drain.disableEviction` so that no PodDisruptionBudget
-  can stop a worker (the control-plane Plan still evicts). `wait-for-jobs.sh` stays in the Secret, unused by the examples, because removing a
-  script starts a patch round. Tested on k3d (Kubernetes 1.35; the cap and the bypass with kubectl 1.30 and 1.35.6) with seconds for hours:
-  the cap kills a pod with a longer grace period and lengthens a shorter one (accepted);
-  `drain.skipWaitForDeleteTimeout` does not cut a wait short; a budget that allows nothing is bypassed;
-  a Job needs `podReplacementPolicy: Failed` not to be restarted elsewhere. Not tested:
-  `check-etcd.sh` as a worker's prepare step on a real kubeadm cluster.
+  runs `check-etcd.sh` like the control-plane Plan, then drains with a hard cap, `DRAIN_CAP` (24h, per
+  cluster): PodDisruptionBudgets and each pod's own grace period count until the cap, then a short last
+  call without budgets, then the controller's drain step empties the node with `gracePeriod: 0`. The
+  capped drain is a few lines of shell in the Plan's `prepare.args`, not a script in the Secret, so that
+  it starts no patch round; `wait-for-jobs.sh` stays in the Secret, unused, for the same reason.
+  Tested on k3d (Kubernetes 1.35, kubectl 1.35) with seconds for hours: a pod ignoring SIGTERM dies on
+  its own grace period, a budget that allows nothing holds until the cap, a pod with a longer grace
+  period is removed after the last call. Found on the way: `drain.gracePeriod` alone lengthens short
+  grace periods, `drain.skipWaitForDeleteTimeout` does not cut a wait short, and a second delete with a
+  shorter grace period does not stop a container that is already shutting down (only its object goes).
+  A Job needs `podReplacementPolicy: Failed` not to be restarted elsewhere. Not tested:
+  `check-etcd.sh` as a worker's prepare step on a real kubeadm cluster, and a real 24h drain.
 - Two Plans stay for now. A control-plane node can lose the lock to workers at every shared window, so
   the control-plane Plan keeps a window day of its own; one Plan for all nodes would remove that and is
   the owner's open decision.

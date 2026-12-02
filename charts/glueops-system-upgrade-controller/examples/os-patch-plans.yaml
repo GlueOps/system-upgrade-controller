@@ -28,10 +28,10 @@ spec:
   # the os-patch-lock Lease (files/os-patch/lock.sh).
   exclusive: true
   # 9d: up to 7d for the next window (one day a week) + up to 2h etcd wait + the lock (a worker's
-  # drain, up to its drain.timeout of 25h, then patch and reboot, 2h) + 3h for this node's drain,
+  # drain, up to its DRAIN_CAP of 24h, then patch and reboot, 2h) + 3h for this node's drain,
   # apt and reboot (the prepare script won't start the drain with less than
   # DISRUPTION_BUDGET_MINUTES left).
-  # cluster: keep above (max gap between windows) + the workers Plan's drain.timeout + 8h.
+  # cluster: keep above (max gap between windows) + the workers Plan's DRAIN_CAP + 9h.
   # Keep one window day that the workers Plan does not have (friday here): after a worker's long
   # drain this node has to wait for a window again, and on a shared day the next worker usually
   # takes the lock first.
@@ -76,9 +76,8 @@ spec:
       - name: HOLD_PACKAGES
         value: "kubeadm kubelet kubectl containerd.io docker-ce docker-ce-cli docker-buildx-plugin docker-compose-plugin docker-ce-rootless-extras"
 ---
-# Workers, one at a time: drain, patch, reboot if needed. The drain gives every pod up to
-# drain.gracePeriod to finish after SIGTERM, then the pod is killed: long-running work gets that
-# long and no longer.
+# Workers, one at a time: drain, patch, reboot if needed. The drain honours PodDisruptionBudgets
+# and each pod's own terminationGracePeriodSeconds for DRAIN_CAP (prepare.envs), and no longer.
 apiVersion: upgrade.cattle.io/v1
 kind: Plan
 metadata:
@@ -94,8 +93,8 @@ spec:
   concurrency: 1
   exclusive: true                # see the masters Plan
   # 9d: up to 7d for the next window + etcd (2h) + the lock (a control-plane node's drain, patch and
-  # reboot, ~3h) + this node's drain (drain.timeout, 25h) + apt and reboot (2h).
-  # cluster: with another drain.gracePeriod, keep above (max gap between windows) + drain.timeout + 8h.
+  # reboot, ~3h) + this node's drain (DRAIN_CAP, 24h, and its last call) + apt and reboot (2h).
+  # cluster: with another DRAIN_CAP, keep above (max gap between windows) + DRAIN_CAP + 9h.
   jobActiveDeadlineSecs: 777600
   postCompleteDelay: "2m"
   # cluster: the release channel, https://github.com/<org>/<repository>/releases/latest. Publishing a
@@ -116,24 +115,41 @@ spec:
     deleteEmptydirData: true
     force: true
     ignoreDaemonSets: true
-    # cluster: the hard cap, in seconds (24h). Every pod on the node gets SIGTERM when the drain
-    # starts and is killed this long after, whatever its own terminationGracePeriodSeconds says:
-    # a longer one is cut, and a shorter one is LENGTHENED, so a pod that ignores SIGTERM holds the
-    # node for the whole cap. Four settings follow it: timeout below, DISRUPTION_BUDGET_MINUTES,
-    # both Plans' jobActiveDeadlineSecs, and the chart value osPatch.prometheusRule.cordonedFor.
-    gracePeriod: 86400
-    # Pods are deleted, not evicted, so a PodDisruptionBudget cannot stop a worker.
+    # This step runs after the capped drain in prepare, and removes what that left behind without
+    # waiting: budgets do not count and nothing gets more time.
     disableEviction: true
-    # cluster: gracePeriod + 1h. How long the drain waits for the pods to be gone.
-    timeout: 25h
+    gracePeriod: 0
+    timeout: 10m
   prepare:
     image: alpine/k8s:1.35.9
-    command: ["sh"]
-    args: ["/host/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts/check-etcd.sh"]
+    command: ["sh", "-c"]
     envs:
-      # cluster: drain.timeout + 2h, in minutes. What the drain, apt and the reboot must have left
-      # of jobActiveDeadlineSecs before the node is touched.
-      - {name: DISRUPTION_BUDGET_MINUTES, value: "1620"}
+      # cluster: the hard cap. For this long the drain honours PodDisruptionBudgets and gives each
+      # pod its own terminationGracePeriodSeconds. Three settings follow it:
+      # DISRUPTION_BUDGET_MINUTES, both Plans' jobActiveDeadlineSecs, and the chart value
+      # osPatch.prometheusRule.cordonedFor.
+      - {name: DRAIN_CAP, value: "24h"}
+      # After the cap budgets no longer count, and what is left gets SIGTERM, if it had none yet,
+      # and this much longer.
+      - {name: DRAIN_LAST_CALL, value: "10m"}
+      # cluster: DRAIN_CAP + DRAIN_LAST_CALL + drain.timeout + 2h, in minutes. What the drain, apt
+      # and the reboot must have left of jobActiveDeadlineSecs before the node is touched.
+      - {name: DISRUPTION_BUDGET_MINUTES, value: "1580"}
+    args:
+      - |
+        # window, etcd and the lock, as on a control-plane node
+        sh /host/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts/check-etcd.sh || exit 1
+        # the controller's own pods are left alone, as in its drain step
+        drain() {
+          kubectl drain "$SYSTEM_UPGRADE_NODE_NAME" --pod-selector='!upgrade.cattle.io/controller' \
+            --ignore-daemonsets --delete-emptydir-data --force "$@"
+        }
+        echo "draining: budgets and each pod's own grace period count for $DRAIN_CAP"
+        drain --timeout="$DRAIN_CAP" && exit 0
+        echo "cap reached: budgets no longer count, and what is left has $DRAIN_LAST_CALL"
+        drain --disable-eviction --timeout="$DRAIN_LAST_CALL" && exit 0
+        echo "still not empty: the drain step removes what is left"
+        exit 0
   upgrade:
     image: ubuntu:24.04
     command: ["chroot", "/host"]
