@@ -21,17 +21,17 @@ spec:
               See
               https://github.com/GlueOps/system-upgrade-controller/blob/main/charts/glueops-system-upgrade-controller/OS-PATCHING.md#when-a-job-fails
 
-        # Catches what the alert above can't: a Job deleted before anyone looked, or one still
-        # waiting. A worker can be cordoned for WAIT_TIMEOUT_HOURS (40h), then until the next window
-        # (up to 7d), so a normal round stays under 9d.
+        # Catches what the alert above can't: a Job deleted before anyone looked, or a node
+        # that never came back. A node is cordoned for its drain (up to the workers Plan's
+        # drain.timeout, 25h in the example), apt and the reboot, so a normal one stays under 2d.
         - alert: OSPatchNodeCordonedTooLong
           expr: |
             kube_node_spec_unschedulable == 1
-          for: 9d
+          for: 2d
           labels:
             severity: warning
           annotations:
-            summary: "Node {{ $labels.node }} has been cordoned for more than 9 days"
+            summary: "Node {{ $labels.node }} has been cordoned for more than 2 days"
             description: >-
               Possibly left behind by a failed or deleted OS patch Job.
               See

@@ -3,9 +3,9 @@
 Ubuntu OS patching for GlueKube clusters, run inside the cluster by the
 [GlueOps fork](../../README.md#glueops-fork) of system-upgrade-controller.
 
-Control-plane nodes go one at a time, and only while etcd and every control plane are healthy. Each
-worker is cordoned first, then waits for its Job pods to finish (up to 40h by default) before it is
-drained. Then apt runs on the host, and the node reboots whenever apt changed anything. The example
+Nodes go one at a time, and only while etcd and every control plane are healthy. A node is drained,
+and the drain waits for each evicted pod to finish within its own `terminationGracePeriodSeconds`
+(see [Long-running workloads](#long-running-workloads)). Then apt runs on the host, and the node reboots whenever apt changed anything. The example
 Plans run a full `apt-get dist-upgrade` (`PATCH_MODE=full`) and keep the Kubernetes and container
 runtime packages out of it with `HOLD_PACKAGES`; `PATCH_MODE=security` limits a round to Ubuntu's
 security updates.
@@ -38,9 +38,7 @@ which GitHub sees.
 2. Install the chart with `examples/os-patch-values.yaml` (see the [chart README](README.md)).
 3. Copy `examples/os-patch-plans.yaml`, edit the fields marked "cluster" (the channel is there twice,
    once per Plan), and `kubectl apply -f` it. In a namespace other than
-   `glueops-core-system-upgrade-controller`, also change both Plans' `namespace`, and keep the
-   workers Plan's `SUC_NAMESPACE` entry: without it the first worker waits for its own Job, stays
-   cordoned for `WAIT_TIMEOUT_HOURS` and fails. The first round starts at the Plans' next window, or
+   `glueops-core-system-upgrade-controller`, also change both Plans' `namespace`. The first round starts at the Plans' next window, or
    within seconds if a window is open.
 
 A cluster that already has these Plans with a fixed `spec.version` is patched again when they switch
@@ -48,8 +46,8 @@ to a channel, unless the channel's newest release has exactly that version as it
 
 ## When a Job fails
 
-A Job fails when a step keeps failing (`SYSTEM_UPGRADE_JOB_BACKOFF_LIMIT`, 3 in the example values), when a worker
-still has blocking pods after `WAIT_TIMEOUT_HOURS`, or when it hits `jobActiveDeadlineSecs`. Then:
+A Job fails when a step keeps failing (`SYSTEM_UPGRADE_JOB_BACKOFF_LIMIT`, 3 in the example values), for example a
+drain that runs out of `drain.timeout` each time, or when it hits `jobActiveDeadlineSecs`. Then:
 
 - the node **stays cordoned** (a control-plane node that failed its etcd check was never cordoned),
 - the Plan **stops**: no other node of that Plan is patched until this one is dealt with,
@@ -70,9 +68,8 @@ round seems late.
    kubectl -n $NS get jobs
    kubectl -n $NS logs job/<job> --all-containers --prefix
    ```
-   Usual causes: pods still running after the wait (`prepare`; if the log counts one blocking pod
-   on a node with no Job pods, the workers Plan has lost its `SUC_NAMESPACE` entry and the Job is
-   waiting for itself), a window `window.sh` can't read,
+   Usual causes: a pod that takes longer to shut down than `drain.timeout` (`drain`: "global
+   timeout reached"), a window `window.sh` can't read,
    such as a 12h time or an unknown time zone (`prepare`), too little time left before the Job
    deadline (`prepare`, raise `jobActiveDeadlineSecs`), a PodDisruptionBudget blocking the drain
    (`drain`), etcd or a control plane unhealthy (`prepare`), apt or the
@@ -81,11 +78,7 @@ round seems late.
    - **Retry the node:** `kubectl -n $NS delete job <job>`, then
      `kubectl -n $NS rollout restart deploy/system-upgrade-controller`. The Job is recreated within
      seconds, even outside the window, and then waits in `prepare` for the window. (On a Plan that
-     was paused or abandoned since the failure, it is recreated at the next window instead.) After a
-     worker ran out of `WAIT_TIMEOUT_HOURS`, deal with the blocking pods or raise it first, or the
-     retry fails at once. The worker wait
-     restarts from zero only if the Plan's hash changed (the deadline is kept in
-     `/var/lib/system-upgrade/wait-since-*` on the node).
+     was paused or abandoned since the failure, it is recreated at the next window instead.)
    - **Skip this node for now:** `kubectl label node <node> gluekube.io/os-patch=disabled`,
      `kubectl uncordon <node>`, and `kubectl -n $NS delete job <job>`. The Plan moves on to its next
      node, the uncordon frees the lock for the other Plan, and deleting the Job stops the alert and
@@ -98,7 +91,7 @@ round seems late.
 3. Check the node ends up uncordoned and labelled `plan.upgrade.cattle.io/<plan>=<hash>`.
 
 **A node that does not come back from its reboot** fails nothing: its Job neither finishes nor fails,
-it keeps the lock, both Plans stop, and no alert fires for 9 days. Repair the node, or delete the
+it keeps the lock, both Plans stop, and no alert fires for 2 days. Repair the node, or delete the
 Node object, which frees the lock and removes the Job.
 
 ## Day to day
@@ -121,11 +114,10 @@ Node object, which frees the lock and removes the Job.
 - **Change another Plan setting** (`PATCH_MODE`, `HOLD_PACKAGES`, drain, ...): it applies to nodes
   patched from then on; nodes already done keep what they got. Editing these fields, or deleting the
   Plan, while one of its Jobs runs makes the controller delete and recreate the Job, killing its pod.
-  That is harmless while the pod is still waiting in `prepare` (a worker keeps its place in the 40h
-  wait), and dangerous in the middle of apt. So either check what the Job is doing first
+  That is harmless while the pod is still waiting in `prepare`, and dangerous in the middle of apt. So either check what the Job is doing first
   (`kubectl -n $NS logs job/<job> --all-containers --prefix --tail=20`), or pause the Plan, wait
-  until `APPLYING` is empty, edit, and take the pause off. A worker that is cordoned and waiting for
-  Job pods counts as in progress, so that can take until its drain window:
+  until `APPLYING` is empty, edit, and take the pause off. A node whose drain is waiting for a
+  pod to shut down counts as in progress, so that can take as long as `drain.timeout`:
   ```sh
   kubectl -n $NS get plans -o custom-columns=NAME:.metadata.name,APPLYING:.status.applying
   ```
@@ -134,7 +126,6 @@ Node object, which frees the lock and removes the Job.
   label does not stop its Job, which would carry on and drain the node later. While the Job is still
   waiting in `prepare`, delete it (`kubectl -n $NS delete job <job>`) and then `kubectl uncordon
   <node>`. Once it is draining or patching, let it finish.
-- **Make a worker wait for a non-Job pod too:** label the pod `gluekube.io/drain-blocking=true`.
 - **See where a Plan is:**
   ```sh
   kubectl -n $NS get plan <plan> -o jsonpath='{.status.latestVersion}{"\n"}{.status.applying}{"\n"}{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
@@ -153,11 +144,11 @@ kubectl -n $NS annotate plan <plan> --overwrite glueops.upgrade.cattle.io/abando
   kubectl -n $NS get plan <plan> -o jsonpath='{.status.latestVersion}')"
 ```
 
-Do it on both Plans. A pause waits for the node in progress, and a worker that is cordoned and waiting
-for its Job pods is in progress. Abandon only when the channel has a newer release than the Plan's
+Do it on both Plans. A pause waits for the node in progress, and a node whose drain is waiting for
+a pod to shut down is in progress. Abandon only when the channel has a newer release than the Plan's
 version: without one the Plan stays stopped, with nothing patched and no alert. Abandoning takes
 effect up to 15 minutes later, and the new round then covers every node, the ones already done
-included; a worker's 40h wait starts again. If the Plans are managed from Git, put the annotation
+included. If the Plans are managed from Git, put the annotation
 there. The [fork's README](../../README.md#glueops-fork) has the details and the limits.
 
 ## The window
@@ -170,20 +161,44 @@ window:
   timeZone: "UTC"                 # an IANA name, e.g. Europe/Paris
 ```
 
-The controller starts no node outside the window. A worker can then wait for its Job pods for many
-hours, so the prepare scripts (`window.sh`) check the window again before the drain:
+The controller starts no node outside the window. A node can then wait for etcd or for the lock,
+so the prepare script (`check-etcd.sh`, with `window.sh`) checks the window again right before the
+drain:
 
-- **Workers:** cordon, wait for Job pods, then wait for the window before the drain. A worker whose
-  Jobs finish on Tuesday at 03:00 stays cordoned and is drained at the next window.
-- **Control-plane nodes:** wait for the window, then for etcd. If the etcd wait outlasts the window,
-  wait for the next one and check etcd again.
-- A node that has started draining or patching carries on when the window closes.
+- Every node waits for the window, then for etcd, then for the lock. If those waits outlast the
+  window, it waits for the next one and checks etcd again.
+- A node that has started draining or patching carries on when the window closes. The window
+  decides when a drain may **start**: a drain that waits hours for a pod to shut down patches and
+  reboots the node whenever that pod is done, which can be outside the window.
 - The run after the reboot doesn't wait (`done-*` marker): the node is uncordoned at once.
 
 A round can take several windows. Keep each Plan's `jobActiveDeadlineSecs` above the longest wait
 (see the comments in `examples/os-patch-plans.yaml`). The scripts read the window from the Plan on
 every check, so an edit applies to a node already waiting. The time zone comes from the node's
 `/usr/share/zoneinfo`; an unknown one fails the Job instead of falling back to UTC.
+
+## Long-running workloads
+
+Nothing waits for a workload to finish before the drain starts. What protects long-running work is
+its own `terminationGracePeriodSeconds`: the drain evicts the pod, the pod gets `SIGTERM` at once
+and has that long to finish or checkpoint, and the drain waits for it before the node is patched.
+
+- **`drain.timeout` in the workers Plan must be above the longest grace period** (25h in the
+  example, for 24h). A pod is never cut short by the timeout, but a drain that gives up fails that
+  attempt of the patch Job, and after `SYSTEM_UPGRADE_JOB_BACKOFF_LIMIT` more the Job fails.
+- **A Job that should not be restarted elsewhere needs `podReplacementPolicy: Failed`.** Without
+  it Kubernetes creates a replacement pod as soon as the old one starts shutting down and counts the
+  old one as failed, even when it then finishes cleanly. With it, a pod that exits 0 inside its
+  grace period completes its Job (both tested on Kubernetes 1.35).
+- A pod that exits on `SIGTERM` straight away is not protected by its grace period.
+- A PodDisruptionBudget that allows no disruption blocks the drain until `drain.timeout`.
+
+The Secret also carries `wait-for-jobs.sh`, which the example Plans do not use: as the workers
+Plan's `prepare` script it cordons a worker and waits (`WAIT_TIMEOUT_HOURS`, 40 by default) for
+Job pods and pods labelled `gluekube.io/drain-blocking=true` to end before the drain. It needs
+`SUC_NAMESPACE` set to the Plan's namespace
+(`{name: SUC_NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}`), or it waits for
+its own pod.
 
 ## One node at a time
 
@@ -198,8 +213,13 @@ before its drain, every node takes the Lease `os-patch-lock` in the controller's
   looks (see [When a Job fails](#when-a-job-fails)).
 - Who holds it: `kubectl -n $NS get lease os-patch-lock -o yaml`.
 
+A drain that waits for a pod to shut down holds the lock for that long, so no other node of either
+Plan starts meanwhile. With short windows and pods that use a long grace period, expect about one
+such node per window.
+
 Before the drain, the prepare script also checks that the Job has at least
-`DISRUPTION_BUDGET_MINUTES` (180) left before its `jobActiveDeadlineSecs`. If not, it fails before
+`DISRUPTION_BUDGET_MINUTES` (180 by default; the workers Plan sets `drain.timeout` + 2h) left before
+its `jobActiveDeadlineSecs`. If not, it fails before
 touching the node, rather than being killed in the middle of apt.
 
 ## Rolling out changes
@@ -209,8 +229,8 @@ touching the node, rather than being killed in the middle of apt.
   to it (see the [chart README](README.md#gluekube-os-patching)).
 - **Controller settings** (`config` in the values): the chart restarts the controller when they
   change. Do it between Jobs.
-- **Keep `SYSTEM_UPGRADE_JOB_ACTIVE_DEADLINE_SECONDS_MAX` at `0`:** the Plans need days (17d for
-  workers), see [The window](#the-window).
+- **Keep `SYSTEM_UPGRADE_JOB_ACTIVE_DEADLINE_SECONDS_MAX` at `0`:** the Plans need days (9d in
+  the examples), see [The window](#the-window).
 - **Uninstall:** see the [chart README](README.md#gluekube-os-patching).
 
 ## Why is nothing happening?

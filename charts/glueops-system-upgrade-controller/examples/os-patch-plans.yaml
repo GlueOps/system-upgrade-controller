@@ -27,11 +27,12 @@ spec:
   # Only keeps two SUC Jobs off the same node. One node at a time across both Plans is done by
   # the os-patch-lock Lease (files/os-patch/lock.sh).
   exclusive: true
-  # 8d: up to 7d for the next window (one day a week) + up to 2h etcd wait + the lock (another
-  # node's drain, patch and reboot, ~3h) + 3h for this node's drain, apt and reboot (the prepare
-  # script won't start the drain with less than DISRUPTION_BUDGET_MINUTES left).
-  # cluster: can be lower when the window is open more often (max gap between windows + 8h).
-  jobActiveDeadlineSecs: 691200
+  # 9d: up to 7d for the next window (one day a week) + up to 2h etcd wait + the lock (a worker's
+  # drain, up to its drain.timeout of 25h, then patch and reboot, 2h) + 3h for this node's drain,
+  # apt and reboot (the prepare script won't start the drain with less than
+  # DISRUPTION_BUDGET_MINUTES left).
+  # cluster: keep above (max gap between windows) + the workers Plan's drain.timeout + 8h.
+  jobActiveDeadlineSecs: 777600
   postCompleteDelay: "3m"        # let a rebooted node settle before the next one starts
   # cluster: the release channel, https://github.com/<org>/<repository>/releases/latest. Publishing a
   # release there starts a round; see OS-PATCHING.md. The placeholder resolves nowhere, on purpose.
@@ -72,7 +73,8 @@ spec:
       - name: HOLD_PACKAGES
         value: "kubeadm kubelet kubectl containerd.io docker-ce docker-ce-cli docker-buildx-plugin docker-compose-plugin docker-ce-rootless-extras"
 ---
-# Workers, one at a time: cordon, wait for Job pods, drain, patch, reboot if needed.
+# Workers, one at a time: drain, patch, reboot if needed. The drain gives every pod its own
+# terminationGracePeriodSeconds to finish, so long-running work is protected by that setting.
 apiVersion: upgrade.cattle.io/v1
 kind: Plan
 metadata:
@@ -87,10 +89,10 @@ spec:
       # cluster: e.g. limit to one pool: {key: pool, operator: In, values: [batch]}
   concurrency: 1
   exclusive: true                # see the masters Plan
-  # 17d: up to 7d for a window before the cordon + WAIT_TIMEOUT_HOURS (40h) + up to 7d for a window
-  # after the wait + etcd (2h) + the lock (~3h) + drain, apt, reboot (3h). cluster: keep above
-  # 2 x (max gap between windows) + WAIT_TIMEOUT_HOURS + 8h.
-  jobActiveDeadlineSecs: 1468800
+  # 9d: up to 7d for the next window + etcd (2h) + the lock (a control-plane node's drain, patch and
+  # reboot, ~3h) + this node's drain (drain.timeout, 25h) + apt and reboot (2h). cluster: keep above
+  # (max gap between windows) + drain.timeout + 8h.
+  jobActiveDeadlineSecs: 777600
   postCompleteDelay: "2m"
   # cluster: the release channel, https://github.com/<org>/<repository>/releases/latest. Publishing a
   # release there starts a round; see OS-PATCHING.md. The placeholder resolves nowhere, on purpose.
@@ -110,17 +112,18 @@ spec:
     deleteEmptydirData: true
     force: true
     ignoreDaemonSets: true
-    timeout: 1h
+    # cluster: above the longest terminationGracePeriodSeconds of the pods on these nodes (24h
+    # here). An evicted pod always gets its whole grace period; this is how long the drain waits
+    # for it. With less, the drain gives up and the Job uses up its retries.
+    timeout: 25h
   prepare:
     image: alpine/k8s:1.35.9
     command: ["sh"]
-    args: ["/host/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts/wait-for-jobs.sh"]
+    args: ["/host/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts/check-etcd.sh"]
     envs:
-      - {name: WAIT_TIMEOUT_HOURS, value: "40"}   # cluster: give up after this (node stays cordoned)
-      - {name: POLL_SECONDS, value: "300"}
-      - {name: BLOCKING_LABEL, value: "gluekube.io/drain-blocking"}   # <label>=true pods block too
-      # the Job's own namespace: the script ignores pods there, or it would wait for itself
-      - {name: SUC_NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+      # what the drain, apt and the reboot must have left of jobActiveDeadlineSecs before the node
+      # is touched: drain.timeout + 2h
+      - {name: DISRUPTION_BUDGET_MINUTES, value: "1620"}
   upgrade:
     image: ubuntu:24.04
     command: ["chroot", "/host"]

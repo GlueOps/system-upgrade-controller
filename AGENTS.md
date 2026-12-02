@@ -337,8 +337,8 @@ Resync report checklist:
   Prometheus' `{{ $labels.x }}` needs no escaping.
 - GlueKube OS patching (scripts Secret, its two roles, alerts) is in the chart behind `osPatch.*`.
   GlueOps installs it in namespace `glueops-core-system-upgrade-controller`; it renders in any namespace
-  (a chart user asked, 2026-12-02), where the workers Plan must set `SUC_NAMESPACE` (the example Plan takes it from the pod's namespace), because
-  `wait-for-jobs.sh` defaults to GlueOps' namespace and the scripts are not changed for this. The scripts were taken unchanged from
+  (a chart user asked, 2026-12-02). Only `wait-for-jobs.sh`, which the example Plans no longer use, names
+  GlueOps' namespace, as the default of `SUC_NAMESPACE`; the scripts are not changed for this. The scripts were taken unchanged from
   GlueOps/old-system-upgrade-controller at `a6a938f`, which is what was deployed, so moving a cluster to
   the chart starts no round. `window.sh` is redundant with the patched controller but stays until it is
   removed on purpose. The runbook the alerts point to
@@ -349,6 +349,13 @@ Resync report checklist:
   `HOLD_PACKAGES`, because `upgrade.sh` protects those from being un-held but does not hold them (CI
   checks the list against the script's). `cri-tools` and `kubernetes-cni` are not listed: within a pkgs.k8s.io
   minor repository they only get small bumps, and kubeadm's own instructions do not hold them either.
+- The example workers Plan does not wait for Job pods before the drain (owner's choice, 2026-12-02): it
+  runs `check-etcd.sh` like the control-plane Plan, and long-running work is protected by each pod's own
+  grace period, with `drain.timeout` above the longest one (25h for 24h). `wait-for-jobs.sh` stays in the
+  Secret, unused by the examples, because removing a script starts a patch round. Tested on k3d with
+  seconds instead of hours: the drain waits for the pod; a Job needs `podReplacementPolicy: Failed` not
+  to be restarted elsewhere; a timeout below the shutdown time costs patch Job attempts but does not
+  kill the pod. Not tested: `check-etcd.sh` as a worker's prepare step on a real kubeadm cluster.
 - When `apt-get update` cannot reach a repository, the Job fails after its retries and the node stays
   cordoned until a person recovers it. The owner accepts this (2026-12-02).
 - Test builds (`sha-*` images, `0.0.0-sha-*` charts) are deleted after 5 days by `cleanup.yml`, using
