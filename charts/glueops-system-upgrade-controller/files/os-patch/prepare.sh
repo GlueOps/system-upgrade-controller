@@ -36,8 +36,8 @@ fi
 # starts a new one.
 SINCE="$STATE/draining-since-${SYSTEM_UPGRADE_PLAN_NAME}-${SYSTEM_UPGRADE_PLAN_LATEST_HASH}"
 drain_began() {
-  [ -s "$SINCE" ] &&
-    [ "$(kubectl get node "$SYSTEM_UPGRADE_NODE_NAME" -o jsonpath='{.spec.unschedulable}')" = true ]
+  case "$(cat "$SINCE" 2>/dev/null)" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$(kubectl get node "$SYSTEM_UPGRADE_NODE_NAME" -o jsonpath='{.spec.unschedulable}')" = true ]
 }
 
 healthy() {

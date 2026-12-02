@@ -162,9 +162,34 @@ run DRAIN_CAP_HOURS=24; expect_rc $? 0 "exits 0"
 [ "$(drains)" = 1 ] && ok "one drain" || bad "one drain (got $(drains))"
 expect_called '^kubectl drain .* --disable-eviction --timeout=10m$' "the last call"
 
+echo "a cap that is long over still needs time for the last call, apt and the reboot"
+# last call 10m + drain step 10m + etcd 2m + 2h = 142m
+setup; echo true > "$T/fx/unschedulable"; echo $(( 1000000 - 900000 )) > /var/lib/system-upgrade/draining-since-os-patch-hash1
+echo $((130 * 60)) > "$T/fx/deadline"; run DRAIN_CAP_HOURS=24; expect_fail $? "130m is not enough"
+expect_not_called '^kubectl drain' "no drain"
+
+echo "a node someone cordoned by hand, with no drain on record, gets a whole cap"
+setup; echo true > "$T/fx/unschedulable"; run DRAIN_CAP_HOURS=24; expect_rc $? 0 "exits 0"
+expect_called '^kubectl drain .* --timeout=86400s$' "a whole cap"
+expect_not_called 'disable-eviction' "budgets were never bypassed"
+
+echo "a record that is not a time is not believed"
+setup; echo true > "$T/fx/unschedulable"; echo garbage > /var/lib/system-upgrade/draining-since-os-patch-hash1; run DRAIN_CAP_HOURS=24; expect_rc $? 0 "exits 0"
+expect_called '^kubectl drain .* --timeout=86400s$' "a whole cap"
+
+echo "the last call is as long as it is set"
+setup; echo held > "$T/fx/drain"; run DRAIN_CAP_HOURS=1 DRAIN_LAST_CALL_MINUTES=3; expect_rc $? 0 "exits 0"
+expect_called '^kubectl drain .* --disable-eviction --timeout=3m$' "3m"
+
+echo "by default etcd is waited for for two hours, then the attempt fails"
+setup; touch "$T/fx/etcd-unhealthy"; run ETCD_WAIT_MINUTES=; expect_fail $? "fails"
+waited=$(( $(cat "$T/clock") - 1000000 ))
+[ "$waited" -ge 7200 ] && [ "$waited" -lt 7400 ] && ok "after about 120 minutes" || bad "after about 120 minutes (waited ${waited}s)"
+
 echo "but one that was uncordoned since gets a new cap"
 setup; echo $(( 1000000 - 80000 )) > /var/lib/system-upgrade/draining-since-os-patch-hash1; run DRAIN_CAP_HOURS=24; expect_rc $? 0 "exits 0"
 expect_called '^kubectl drain .* --timeout=86400s$' "a whole cap"
+[ "$(cat /var/lib/system-upgrade/draining-since-os-patch-hash1)" = 1000000 ] && ok "and the record is the new start" || bad "and the record is the new start"
 
 echo "the script does not look at the Plan's window: the controller decides when a node starts"
 setup; run; expect_not_called 'get plan' "the Plan is not read"
