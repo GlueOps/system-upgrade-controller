@@ -386,7 +386,7 @@ Resync report checklist:
     node picked up again (no drain, no reboot); a state directory with no room for the done marker
     (the Job failed with the node cordoned, not labelled and not rebooted, and the runbook's retry
     finished it once space was freed); `apt-get` and `dpkg` killed while configuring (19 packages
-    left unconfigured: that pod used up its ten tries and failed, the Job's next pod repaired the
+    left unconfigured: that pod used up its tries and failed, the Job's next pod repaired the
     node with `dpkg --configure -a`, patched and rebooted it). The last full round ran the final
     chart and the example Plan as shipped. Not tested live: a real 24h drain, GlueKube's own node
     images, and the alerts in a real Prometheus.
