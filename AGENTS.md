@@ -374,17 +374,22 @@ Resync report checklist:
   - **etcd is checked again after the drain**, because a drain of up to the cap makes the first check
     old; unhealthy for 2 hours then fails that attempt with the node cordoned.
   - Tested: the scripts against stubs in CI (`test/os-patch/`, 162 assertions), and on 2026-12-02 on
-    three throwaway kubeadm clusters (Hetzner, Ubuntu 24.04, Kubernetes 1.35, stacked etcd, 3 control
-    planes each): the etcd gate with real certificates; workers and control-plane nodes patched and
+    throwaway kubeadm clusters (Hetzner, Ubuntu 24.04, Kubernetes 1.35, stacked etcd; three with 3
+    control planes each, one with a single control plane): the etcd gate with real certificates;
+    workers and control-plane nodes patched and
     rebooted (19 packages upgraded, the Kubernetes packages held by the script); a one-hour cap with
     a budget that allowed nothing, a pod ignoring SIGTERM and a Job pod with a 2h grace period; a
     patch pod deleted mid-drain; a closed window; a control plane NotReady and the runbook's retry; a
     worker rigged to come back with a broken network plugin (the round stopped); a StatefulSet pod
     still shutting down after the last call (one copy throughout); a chart upgrade with changed
     scripts (no round); two releases (a round each, the one published mid-round waited); a patched
-    node picked up again (no drain, no reboot). The last full round ran the final chart and the
-    example Plan as shipped. Not tested live: a real 24h drain, an apt run killed mid-dpkg (tested
-    with real apt in a container), GlueKube's own node images, and the alerts in a real Prometheus.
+    node picked up again (no drain, no reboot); a state directory with no room for the done marker
+    (the Job failed with the node cordoned, not labelled and not rebooted, and the runbook's retry
+    finished it once space was freed); `apt-get` and `dpkg` killed while configuring (19 packages
+    left unconfigured: that pod used up its ten tries and failed, the Job's next pod repaired the
+    node with `dpkg --configure -a`, patched and rebooted it). The last full round ran the final
+    chart and the example Plan as shipped. Not tested live: a real 24h drain, GlueKube's own node
+    images, and the alerts in a real Prometheus.
 - When `apt-get update` cannot reach a repository, the Job fails after its retries and the node stays
   cordoned until a person recovers it. The owner accepts this (2026-12-02).
 - Test builds (`sha-*` images, `0.0.0-sha-*` charts) are deleted after 5 days by `cleanup.yml`, using
