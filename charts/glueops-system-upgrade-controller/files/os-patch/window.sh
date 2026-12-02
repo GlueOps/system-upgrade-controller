@@ -1,4 +1,4 @@
-# Sourced by check-etcd.sh.
+# Sourced by check-etcd.sh and prepare.sh.
 #
 # SUC checks a Plan's window only before the first node of a round: every later node starts as soon
 # as the one before it is done, at any hour. wait_for_window holds a node until its Plan's window is

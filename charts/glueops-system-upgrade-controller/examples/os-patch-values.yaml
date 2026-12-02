@@ -14,7 +14,7 @@ resources:
 
 config:
   SYSTEM_UPGRADE_JOB_IMAGE_PULL_POLICY: IfNotPresent
-  # no cap: the workers Plan needs days
+  # no cap: the Plan needs days
   SYSTEM_UPGRADE_JOB_ACTIVE_DEADLINE_SECONDS_MAX: "0"
   # the pod lost to the reboot plus 2 retries; upstream's 99 retries a failing step until the deadline
   SYSTEM_UPGRADE_JOB_BACKOFF_LIMIT: "3"

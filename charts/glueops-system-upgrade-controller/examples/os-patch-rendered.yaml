@@ -17,8 +17,9 @@ metadata:
   namespace: glueops-core-system-upgrade-controller
 ---
 # Source: system-upgrade-controller/templates/os-patch.yaml
-# Plans mount this Secret and hash its contents: any change to it, even one byte, starts a patch
-# round on every node. Argo CD must never prune or delete it while a Job could be running.
+# The Plan mounts this Secret on every node it patches. Argo CD must never prune or delete it while
+# a Job could be running. A Plan that mounts it without ignoreUpdates also hashes it, and then any
+# change to it starts a patch round.
 apiVersion: v1
 kind: Secret
 metadata:
@@ -29,7 +30,7 @@ metadata:
 type: Opaque
 data:
   check-etcd.sh: <files/os-patch>
-  lock.sh: <files/os-patch>
+  prepare.sh: <files/os-patch>
   upgrade.sh: <files/os-patch>
   window.sh: <files/os-patch>
 ---
@@ -212,19 +213,6 @@ rules:
     resources: ["pods/exec"]
     verbs: ["create"]
 ---
-# Source: system-upgrade-controller/templates/os-patch.yaml
-# The os-patch-lock Lease (lock.sh). Upstream only allows get/update on its own Lease.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: os-patch-lock
-  namespace: glueops-core-system-upgrade-controller
-rules:
-  - apiGroups: ["coordination.k8s.io"]
-    resources: ["leases"]
-    resourceNames: ["os-patch-lock"]
-    verbs: ["get", "update"]
----
 # Source: system-upgrade-controller/templates/rbac.yaml
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -264,21 +252,6 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: os-patch-etcd-check
-subjects:
-  - kind: ServiceAccount
-    name: glueops-core-system-upgrade-controller
-    namespace: glueops-core-system-upgrade-controller
----
-# Source: system-upgrade-controller/templates/os-patch.yaml
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: os-patch-lock
-  namespace: glueops-core-system-upgrade-controller
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: os-patch-lock
 subjects:
   - kind: ServiceAccount
     name: glueops-core-system-upgrade-controller
@@ -431,27 +404,29 @@ spec:
   groups:
     - name: os-patching
       rules:
-        # A failed Job leaves its node cordoned and stops every other node of that Plan.
+        # A failed Job stops the Plan, and leaves its node cordoned if it failed after the drain
+        # began. The metric is the Job's Failed condition, not its failed pods: every reboot costs a
+        # Job one pod.
         # Failed Jobs are kept 7 days (SYSTEM_UPGRADE_JOB_TTL_SECONDS_AFTER_FINISH).
         - alert: OSPatchJobFailed
           expr: |
-            kube_job_status_failed{namespace="glueops-core-system-upgrade-controller", job_name=~"apply-.*"} > 0
+            kube_job_failed{namespace="glueops-core-system-upgrade-controller", job_name=~"apply-.*", condition="true"} > 0
           labels:
             severity: critical
           annotations:
             summary: "OS patch Job {{ $labels.job_name }} failed"
             description: >-
-              Its node is still cordoned and the Plan is stuck until someone acts.
+              The Plan is stuck until someone acts, and the node may still be cordoned.
               See
               https://github.com/GlueOps/system-upgrade-controller/blob/main/charts/glueops-system-upgrade-controller/OS-PATCHING.md#when-a-job-fails
 
         # Catches what the alert above can't: a Job deleted before anyone looked, or a node
-        # that never came back. A node is cordoned for its drain (up to the workers Plan's
+        # that never came back. A node is cordoned for its drain (up to the Plan's
         # DRAIN_CAP_HOURS, 24h in the example), apt and the reboot. The time here is the chart's
         # osPatch.prometheusRule.cordonedFor: keep it above that DRAIN_CAP_HOURS + 3h.
         - alert: OSPatchNodeCordonedTooLong
           expr: |
-            kube_node_spec_unschedulable == 1
+            max by (node) (last_over_time(kube_node_spec_unschedulable[15m])) == 1
           for: 2d
           labels:
             severity: warning

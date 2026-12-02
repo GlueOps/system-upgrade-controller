@@ -1,0 +1,27 @@
+#!/bin/bash
+# Tests the OS patching scripts with stubs for kubectl, apt and reboot, each in the image it runs
+# in on a cluster. See AGENTS.md.
+set -e -o pipefail
+cd "$(dirname "$0")/.."
+
+# as in the example Plan (charts/glueops-system-upgrade-controller/examples/os-patch-plans.yaml)
+plan=charts/glueops-system-upgrade-controller/examples/os-patch-plans.yaml
+PREPARE_IMAGE=$(sed -n 's/^    image: \(alpine\/k8s:.*\)$/\1/p' "${plan}")
+UPGRADE_IMAGE=$(sed -n 's/^    image: \(ubuntu:.*\)$/\1/p' "${plan}")
+[ -n "${PREPARE_IMAGE}" ] && [ -n "${UPGRADE_IMAGE}" ] || { echo "os-patch-test: could not read the images from ${plan}" >&2; exit 2; }
+SHELLCHECK_IMAGE="koalaman/shellcheck:v0.10.0@sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb"
+
+run() {
+    local image=$1 test=$2
+    echo "== ${test} in ${image%%@*}"
+    docker run --rm --network none -v "${PWD}:/repo:ro" "${image}" sh "/repo/test/os-patch/${test}"
+}
+
+echo "== shellcheck"
+docker run --rm --network none -v "${PWD}:/repo:ro" "${SHELLCHECK_IMAGE}" -s sh -S warning \
+    /repo/charts/glueops-system-upgrade-controller/files/os-patch/upgrade.sh \
+    /repo/charts/glueops-system-upgrade-controller/files/os-patch/check-etcd.sh \
+    /repo/charts/glueops-system-upgrade-controller/files/os-patch/prepare.sh \
+    /repo/charts/glueops-system-upgrade-controller/files/os-patch/window.sh
+run "${UPGRADE_IMAGE}" upgrade.test.sh
+run "${PREPARE_IMAGE}" prepare.test.sh

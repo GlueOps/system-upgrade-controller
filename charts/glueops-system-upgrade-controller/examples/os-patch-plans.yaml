@@ -1,40 +1,34 @@
-# The two OS patching Plans (control-plane nodes and workers). Copy per cluster, change the fields
-# marked "cluster", then
+# The OS patching Plan: every Linux node, one at a time. Copy per cluster, change the fields marked
+# "cluster", then
 #   kubectl apply -f <cluster>-plans.yaml
 # Needs the chart installed with examples/os-patch-values.yaml first (controller, CRD, the
-# os-patch-scripts Secret and its roles). How to run rounds, pause and deal with a failed Job:
+# os-patch-scripts Secret and its role). How to run rounds, pause and deal with a failed Job:
 # OS-PATCHING.md next to the chart's README.
 #
-# In a namespace other than glueops-core-system-upgrade-controller, change both Plans' namespace.
-# serviceAccountName is the chart's serviceAccount.name. The paths under /run are directories on the
-# node and can stay.
+# In a namespace other than glueops-core-system-upgrade-controller, change the Plan's namespace.
+# serviceAccountName is the chart's serviceAccount.name. The paths under /run are directories on
+# the node and can stay.
 #
-# Editing a Plan while one of its Jobs runs can kill that Job in the middle of apt: read "Day to
+# Editing the Plan while one of its Jobs runs can kill that Job in the middle of apt: read "Day to
 # day" in OS-PATCHING.md first.
 ---
-# Control-plane nodes, one at a time, only while etcd and every control plane are healthy.
 apiVersion: upgrade.cattle.io/v1
 kind: Plan
 metadata:
-  name: ubuntu-upgrade-masters
+  name: os-patch
   namespace: glueops-core-system-upgrade-controller
 spec:
   nodeSelector:
     matchExpressions:
-      - {key: node-role.kubernetes.io/control-plane, operator: Exists}
+      - {key: kubernetes.io/os, operator: In, values: ["linux"]}
       - {key: gluekube.io/os-patch, operator: NotIn, values: ["disabled"]}
+  # One node at a time, control-plane nodes and workers alike, in no particular order. A node whose
+  # Job failed keeps its turn: nothing else starts until someone has dealt with it.
   concurrency: 1
-  # Only keeps two SUC Jobs off the same node. One node at a time across both Plans is done by
-  # the os-patch-lock Lease (files/os-patch/lock.sh).
-  exclusive: true
-  # 9d: up to 7d for the next window (one day a week) + up to 2h etcd wait + the lock (a worker's
-  # drain, up to its DRAIN_CAP_HOURS of 24, then patch and reboot, 2h) + 3h for this node's drain,
-  # apt and reboot (the prepare script won't start the drain with less than
-  # DISRUPTION_BUDGET_MINUTES left).
-  # cluster: keep above (max gap between windows) + the workers Plan's DRAIN_CAP_HOURS + 9h.
-  # Keep one window day that the workers Plan does not have (friday here): after a worker's long
-  # drain this node has to wait for a window again, and on a shared day the next worker usually
-  # takes the lock first.
+  exclusive: true                # no other Plan's Job on a node while this one patches it
+  # 9d: up to 7d for the next window (one day a week) + up to 2h etcd wait + the drain
+  # (DRAIN_CAP_HOURS, DRAIN_LAST_CALL and drain.timeout) + apt and reboot (2h).
+  # cluster: with another cap, keep above (max gap between windows) + DRAIN_CAP_HOURS + 9h.
   jobActiveDeadlineSecs: 777600
   postCompleteDelay: "3m"        # let a rebooted node settle before the next one starts
   # cluster: the release channel, https://github.com/<org>/<repository>/releases/latest. Publishing a
@@ -43,74 +37,20 @@ spec:
   tolerations:
     - operator: Exists
   serviceAccountName: glueops-core-system-upgrade-controller
-  # cluster: days are OR (any listed day, startTime-endTime each). No node starts outside the window,
-  # and the prepare scripts check it again right before the drain; a node already draining or
-  # patching when it closes carries on.
+  # cluster: days are OR (any listed day, startTime-endTime each). No node starts outside the
+  # window, and the prepare script checks it again right before the drain; a node that is already
+  # draining or patching when it closes carries on.
   window:
-    days: ["monday", "friday"]
+    days: ["monday", "wednesday", "friday"]
     startTime: "09:00"
     endTime: "15:00"
     timeZone: "UTC"
   secrets:
     - name: os-patch-scripts
       path: /host/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts
-  drain:
-    deleteEmptydirData: true
-    force: true
-    ignoreDaemonSets: true
-    timeout: 30m
-  prepare:
-    image: alpine/k8s:1.35.9     # kubectl + sh; keep near the cluster version
-    command: ["sh"]
-    args: ["/host/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts/check-etcd.sh"]
-  upgrade:
-    image: ubuntu:24.04          # only used to chroot into the host
-    command: ["chroot", "/host"]
-    args: ["sh", "/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts/upgrade.sh"]
-    envs:
-      # full: apt-get dist-upgrade, every pending update from every repository on the node.
-      # security: unattended-upgrade, Ubuntu's security pockets only.
-      - {name: PATCH_MODE, value: "full"}
-      # Never upgraded by a patch round. The script does not hold these itself, and a dist-upgrade
-      # takes whatever is not held, so they are listed here. cluster: add your own, space-separated.
-      - name: HOLD_PACKAGES
-        value: "kubeadm kubelet kubectl containerd.io docker-ce docker-ce-cli docker-buildx-plugin docker-compose-plugin docker-ce-rootless-extras"
----
-# Workers, one at a time: drain, patch, reboot if needed. The drain honours PodDisruptionBudgets
-# and each pod's own terminationGracePeriodSeconds for DRAIN_CAP_HOURS (prepare.envs), and no longer.
-apiVersion: upgrade.cattle.io/v1
-kind: Plan
-metadata:
-  name: ubuntu-upgrade-workers
-  namespace: glueops-core-system-upgrade-controller
-spec:
-  nodeSelector:
-    matchExpressions:
-      - {key: node-role.kubernetes.io/control-plane, operator: DoesNotExist}
-      - {key: kubernetes.io/os, operator: In, values: ["linux"]}
-      - {key: gluekube.io/os-patch, operator: NotIn, values: ["disabled"]}
-      # cluster: e.g. limit to one pool: {key: pool, operator: In, values: [batch]}
-  concurrency: 1
-  exclusive: true                # see the masters Plan
-  # 9d: up to 7d for the next window + etcd (2h) + the lock (a control-plane node's drain, patch and
-  # reboot, ~3h) + this node's drain (DRAIN_CAP_HOURS, 24, and its last call) + apt and reboot (2h).
-  # cluster: with another DRAIN_CAP_HOURS, keep above (max gap between windows) + DRAIN_CAP_HOURS + 9h.
-  jobActiveDeadlineSecs: 777600
-  postCompleteDelay: "2m"
-  # cluster: the release channel, https://github.com/<org>/<repository>/releases/latest. Publishing a
-  # release there starts a round; see OS-PATCHING.md. The placeholder resolves nowhere, on purpose.
-  channel: https://example.invalid/set-the-channel/releases/latest
-  tolerations:
-    - operator: Exists
-  serviceAccountName: glueops-core-system-upgrade-controller
-  window:                        # cluster
-    days: ["monday", "wednesday"]
-    startTime: "09:00"
-    endTime: "15:00"
-    timeZone: "UTC"
-  secrets:
-    - name: os-patch-scripts
-      path: /host/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts
+      # A new chart version with changed scripts does not start a round: only a release does. The
+      # next round runs the new scripts.
+      ignoreUpdates: true
   drain:
     deleteEmptydirData: true
     force: true
@@ -123,50 +63,31 @@ spec:
     skipWaitForDeleteTimeout: 60
     timeout: 10m
   prepare:
-    image: alpine/k8s:1.35.9     # runs the capped drain: keep within one minor version of the cluster
-    command: ["sh", "-c"]
+    # kubectl + sh + jq; runs the capped drain: keep within one minor version of the cluster
+    image: alpine/k8s:1.35.9@sha256:b9cb6db0091a2327c0a56ecda69d37fa830c7a96ea669e7382b3ee778aa07a24
+    command: ["sh"]
+    args: ["/host/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts/prepare.sh"]
     envs:
       # cluster: the hard cap. For this long the drain honours PodDisruptionBudgets and gives each
       # pod its own terminationGracePeriodSeconds. Three settings follow it:
-      # DISRUPTION_BUDGET_MINUTES, both Plans' jobActiveDeadlineSecs, and the chart value
+      # DISRUPTION_BUDGET_MINUTES, jobActiveDeadlineSecs, and the chart value
       # osPatch.prometheusRule.cordonedFor.
       - {name: DRAIN_CAP_HOURS, value: "24"}
       # After the cap budgets no longer count, and what is left gets SIGTERM, if it had none yet,
       # and this much longer.
       - {name: DRAIN_LAST_CALL, value: "10m"}
-      # cluster: DRAIN_CAP_HOURS + DRAIN_LAST_CALL + drain.timeout + 2h, in minutes. What the drain, apt
-      # and the reboot must have left of jobActiveDeadlineSecs before the node is touched.
+      # cluster: DRAIN_CAP_HOURS + DRAIN_LAST_CALL + drain.timeout + 2h, in minutes. What the drain,
+      # apt and the reboot must have left of jobActiveDeadlineSecs before the node is touched.
       - {name: DISRUPTION_BUDGET_MINUTES, value: "1580"}
-    args:
-      - |
-        case "$DRAIN_CAP_HOURS" in
-          ''|*[!0-9]*) echo "DRAIN_CAP_HOURS must be a whole number of hours, got '$DRAIN_CAP_HOURS'"; exit 1 ;;
-        esac
-        # window, etcd and the lock, as on a control-plane node
-        sh /host/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts/check-etcd.sh || exit 1
-        # the run after the reboot: upgrade.sh left this file, and there is nothing to drain
-        [ -f "/host/var/lib/system-upgrade/done-${SYSTEM_UPGRADE_PLAN_NAME}-${SYSTEM_UPGRADE_PLAN_LATEST_HASH}" ] && exit 0
-        # the controller's own pods are left alone, as in its drain step
-        drain() {
-          kubectl drain "$SYSTEM_UPGRADE_NODE_NAME" --pod-selector='!upgrade.cattle.io/controller' \
-            --ignore-daemonsets --delete-emptydir-data --force "$@"
-        }
-        echo "draining: budgets and each pod's own grace period count for ${DRAIN_CAP_HOURS}h"
-        end=$(( $(date +%s) + DRAIN_CAP_HOURS * 3600 ))
-        # a drain can also fail on one API error: only the clock ends this stage
-        while left=$(( end - $(date +%s) )); [ "$left" -gt 0 ]; do
-          drain --timeout="${left}s" && exit 0
-          sleep 30
-        done
-        echo "cap reached: budgets no longer count, and what is left has $DRAIN_LAST_CALL"
-        drain --disable-eviction --timeout="$DRAIN_LAST_CALL" && exit 0
-        echo "still not empty: the drain step does not wait for what is left"
-        exit 0
   upgrade:
-    image: ubuntu:24.04
+    # only used to chroot into the host
+    image: ubuntu:24.04@sha256:261d8cb462e9e7dba34577fd5e443220b1d9cc650157958bbab4523a5c5124e2
     command: ["chroot", "/host"]
     args: ["sh", "/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts/upgrade.sh"]
     envs:
-      - {name: PATCH_MODE, value: "full"}       # same as the masters Plan
-      - name: HOLD_PACKAGES                     # same as the masters Plan
-        value: "kubeadm kubelet kubectl containerd.io docker-ce docker-ce-cli docker-buildx-plugin docker-compose-plugin docker-ce-rootless-extras"
+      # full: apt-get dist-upgrade, every pending update from every repository on the node.
+      # security: unattended-upgrade, Ubuntu's security pockets only.
+      - {name: PATCH_MODE, value: "full"}
+      # cluster: packages to keep back besides the ones the script always holds (kubeadm, kubelet,
+      # kubectl, containerd.io and the Docker packages), space-separated.
+      - {name: HOLD_PACKAGES, value: ""}

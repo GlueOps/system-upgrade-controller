@@ -7,27 +7,29 @@ spec:
   groups:
     - name: os-patching
       rules:
-        # A failed Job leaves its node cordoned and stops every other node of that Plan.
+        # A failed Job stops the Plan, and leaves its node cordoned if it failed after the drain
+        # began. The metric is the Job's Failed condition, not its failed pods: every reboot costs a
+        # Job one pod.
         # Failed Jobs are kept 7 days (SYSTEM_UPGRADE_JOB_TTL_SECONDS_AFTER_FINISH).
         - alert: OSPatchJobFailed
           expr: |
-            kube_job_status_failed{namespace="glueops-core-system-upgrade-controller", job_name=~"apply-.*"} > 0
+            kube_job_failed{namespace="glueops-core-system-upgrade-controller", job_name=~"apply-.*", condition="true"} > 0
           labels:
             severity: critical
           annotations:
             summary: "OS patch Job {{ $labels.job_name }} failed"
             description: >-
-              Its node is still cordoned and the Plan is stuck until someone acts.
+              The Plan is stuck until someone acts, and the node may still be cordoned.
               See
               https://github.com/GlueOps/system-upgrade-controller/blob/main/charts/glueops-system-upgrade-controller/OS-PATCHING.md#when-a-job-fails
 
         # Catches what the alert above can't: a Job deleted before anyone looked, or a node
-        # that never came back. A node is cordoned for its drain (up to the workers Plan's
+        # that never came back. A node is cordoned for its drain (up to the Plan's
         # DRAIN_CAP_HOURS, 24h in the example), apt and the reboot. The time here is the chart's
         # osPatch.prometheusRule.cordonedFor: keep it above that DRAIN_CAP_HOURS + 3h.
         - alert: OSPatchNodeCordonedTooLong
           expr: |
-            kube_node_spec_unschedulable == 1
+            max by (node) (last_over_time(kube_node_spec_unschedulable[15m])) == 1
           for: 2d
           labels:
             severity: warning

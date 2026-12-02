@@ -4,8 +4,9 @@ upstream's roles. GlueOps installs it in namespace glueops-core-system-upgrade-c
 namespace works (see the chart's README).
 */ -}}
 {{- if .Values.osPatch.enabled }}
-# Plans mount this Secret and hash its contents: any change to it, even one byte, starts a patch
-# round on every node. Argo CD must never prune or delete it while a Job could be running.
+# The Plan mounts this Secret on every node it patches. Argo CD must never prune or delete it while
+# a Job could be running. A Plan that mounts it without ignoreUpdates also hashes it, and then any
+# change to it starts a patch round.
 apiVersion: v1
 kind: Secret
 metadata:
@@ -39,32 +40,6 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: os-patch-etcd-check
-subjects:
-  - kind: ServiceAccount
-    name: {{ .Values.serviceAccount.name }}
-    namespace: {{ .Release.Namespace }}
----
-# The os-patch-lock Lease (lock.sh). Upstream only allows get/update on its own Lease.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: os-patch-lock
-  namespace: {{ .Release.Namespace }}
-rules:
-  - apiGroups: ["coordination.k8s.io"]
-    resources: ["leases"]
-    resourceNames: ["os-patch-lock"]
-    verbs: ["get", "update"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: os-patch-lock
-  namespace: {{ .Release.Namespace }}
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: os-patch-lock
 subjects:
   - kind: ServiceAccount
     name: {{ .Values.serviceAccount.name }}
