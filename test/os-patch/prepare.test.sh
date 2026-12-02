@@ -43,8 +43,7 @@ case "$*" in
       error-once) echo ok > /t/fx/drain; exit 1 ;;
       held) case "$*" in *--disable-eviction*) exit 0 ;; esac
             t=$(printf "%s" "$*" | sed -n "s/.*--timeout=\([0-9]*\)s.*/\1/p"); echo $(( $(cat /t/clock) + ${t:-0} )) > /t/clock; exit 1 ;;
-      stuck|stuck-for-good) case "$*" in *--grace-period=0*) [ "$(cat /t/fx/drain)" = stuck ]; exit ;; esac
-            t=$(printf "%s" "$*" | sed -n "s/.*--timeout=\([0-9]*\)s.*/\1/p"); echo $(( $(cat /t/clock) + ${t:-0} )) > /t/clock; exit 1 ;;
+      stuck) t=$(printf "%s" "$*" | sed -n "s/.*--timeout=\([0-9]*\)s.*/\1/p"); echo $(( $(cat /t/clock) + ${t:-0} )) > /t/clock; exit 1 ;;
     esac ;;
 esac'
 }
@@ -80,6 +79,14 @@ echo "an empty answer from etcd stops it"
 setup; : > "$T/fx/members"; run; expect_fail $? "fails"
 expect_not_called '^kubectl drain' "no drain"
 
+echo "a member list that cannot be read stops it"
+setup; sed -i 's|  \*"member list"\*) cat /t/fx/members ;;|  *"member list"*) exit 1 ;;|' "$T/bin/kubectl"; run; expect_fail $? "fails when the command fails"
+setup; echo 'not json' > "$T/fx/members"; run; expect_fail $? "fails when the answer is not JSON"
+
+echo "a control plane that is not Ready stops it even when the member count agrees"
+setup; printf 'cp-a=True\ncp-b=True\ncp-c=Unknown\n' > "$T/fx/nodes"; echo '{"members":[{"ID":1},{"ID":2}]}' > "$T/fx/members"; run; expect_fail $? "fails"
+expect_not_called '^kubectl drain' "no drain"
+
 echo "a learner is not counted as a voting member"
 setup; echo '{"members":[{"ID":1},{"ID":2},{"ID":3},{"ID":4,"isLearner":true}]}' > "$T/fx/members"; run; expect_rc $? 0 "exits 0"
 setup; echo '{"members":[{"ID":1},{"ID":2},{"ID":3,"isLearner":true}]}' > "$T/fx/members"; run; expect_fail $? "a learner in place of a member fails"
@@ -105,6 +112,11 @@ echo "the run after the reboot succeeds on a Ready node, without draining or ask
 setup; echo boot-0 > "$MARK"; touch "$T/fx/etcd-unhealthy"; run; expect_rc $? 0 "exits 0"
 expect_not_called '^kubectl drain' "no drain"
 expect_not_called 'endpoint health' "no etcd check"
+
+echo "a marker from an earlier round does not count: the node goes through the gate and the drain"
+setup; echo boot-0 > /var/lib/system-upgrade/done-os-patch-oldhash; run; expect_rc $? 0 "exits 0"
+expect_called 'endpoint health' "etcd is asked"
+[ "$(drains)" = 1 ] && ok "the node is drained" || bad "the node is drained (got $(drains))"
 
 echo "a node that comes back but is not Ready stops the round"
 setup; echo boot-0 > "$MARK"; printf False > "$T/fx/node-ready"; run; expect_fail $? "fails"
@@ -132,9 +144,8 @@ expect_called '^kubectl drain .* --disable-eviction --timeout=10m$' "the last ca
 echo "a node that never empties still lets the patch go ahead, after etcd is checked again"
 setup; echo stuck > "$T/fx/drain"; run DRAIN_CAP_HOURS=1; expect_rc $? 0 "exits 0"
 expect_called '^kubectl drain .* --disable-eviction --timeout=10m$' "the last call ran"
-expect_called '^kubectl drain .* --disable-eviction --grace-period=0 --skip-wait-for-delete-timeout=60 --timeout=10m$' "then a sweep that waits for nothing"
-[ "$(tail -3 "$T/calls" | grep -c 'endpoint health')" -ge 1 ] && ok "etcd is asked after the sweep" || bad "etcd is asked after the sweep"
-setup; echo stuck-for-good > "$T/fx/drain"; run DRAIN_CAP_HOURS=1; expect_rc $? 0 "even a sweep that fails does not hold the node"
+expect_not_called 'grace-period' "nothing is ever deleted without its grace period"
+[ "$(tail -3 "$T/calls" | grep -c 'endpoint health')" -ge 1 ] && ok "etcd is asked after the last call" || bad "etcd is asked after the last call"
 [ "$(health_checks)" = 2 ] && ok "etcd checked again" || bad "etcd checked again (got $(health_checks))"
 
 echo "the health check asks about the whole etcd cluster"
@@ -149,9 +160,9 @@ setup; touch "$T/fx/job-error"; echo 3600 > "$T/fx/deadline"; run DRAIN_CAP_HOUR
 expect_not_called '^kubectl drain' "no drain"
 
 echo "the time a node needs counts the last call and the second etcd wait"
-# cap 1h + last call 10m + drain step 10m + etcd 2m + 2h = 202m
-setup; echo $((201 * 60)) > "$T/fx/deadline"; run DRAIN_CAP_HOURS=1; expect_fail $? "201m is not enough"
-setup; echo $((204 * 60)) > "$T/fx/deadline"; run DRAIN_CAP_HOURS=1; expect_rc $? 0 "204m is enough"
+# cap 1h + last call 10m + etcd 2m + 2h = 192m
+setup; echo $((191 * 60)) > "$T/fx/deadline"; run DRAIN_CAP_HOURS=1; expect_fail $? "191m is not enough"
+setup; echo $((194 * 60)) > "$T/fx/deadline"; run DRAIN_CAP_HOURS=1; expect_rc $? 0 "194m is enough"
 
 echo "the defaults: a 24h cap and a 10m last call"
 setup; echo held > "$T/fx/drain"; run; expect_rc $? 0 "exits 0"
@@ -169,11 +180,11 @@ expect_not_called '^kubectl drain' "no drain"
 [ "$(cat /var/lib/system-upgrade/draining-since-os-patch-hash1)" = $(( 1000000 - 80000 )) ] && ok "the record is kept" || bad "the record is kept"
 
 echo "a later attempt needs time for what is left of the cap only"
-# 6400s of cap left + last call 10m + drain step 10m + etcd 2m + 2h: about 249m
+# 6400s of cap left + last call 10m + etcd 2m + 2h: about 239m
 setup; echo true > "$T/fx/unschedulable"; echo $(( 1000000 - 80000 )) > /var/lib/system-upgrade/draining-since-os-patch-hash1
-echo $((260 * 60)) > "$T/fx/deadline"; run DRAIN_CAP_HOURS=24; expect_rc $? 0 "260m is enough, although a whole cap would not fit"
+echo $((250 * 60)) > "$T/fx/deadline"; run DRAIN_CAP_HOURS=24; expect_rc $? 0 "250m is enough, although a whole cap would not fit"
 setup; echo true > "$T/fx/unschedulable"; echo $(( 1000000 - 80000 )) > /var/lib/system-upgrade/draining-since-os-patch-hash1
-echo $((240 * 60)) > "$T/fx/deadline"; run DRAIN_CAP_HOURS=24; expect_fail $? "240m is not"
+echo $((230 * 60)) > "$T/fx/deadline"; run DRAIN_CAP_HOURS=24; expect_fail $? "230m is not"
 
 echo "a cap that is already over goes straight to the last call"
 setup; echo true > "$T/fx/unschedulable"; echo held > "$T/fx/drain"; echo $(( 1000000 - 90000 )) > /var/lib/system-upgrade/draining-since-os-patch-hash1
@@ -182,9 +193,9 @@ run DRAIN_CAP_HOURS=24; expect_rc $? 0 "exits 0"
 expect_called '^kubectl drain .* --disable-eviction --timeout=10m$' "the last call"
 
 echo "a cap that is long over still needs time for the last call, apt and the reboot"
-# last call 10m + drain step 10m + etcd 2m + 2h = 142m
+# last call 10m + etcd 2m + 2h = 132m
 setup; echo true > "$T/fx/unschedulable"; echo $(( 1000000 - 900000 )) > /var/lib/system-upgrade/draining-since-os-patch-hash1
-echo $((130 * 60)) > "$T/fx/deadline"; run DRAIN_CAP_HOURS=24; expect_fail $? "130m is not enough"
+echo $((125 * 60)) > "$T/fx/deadline"; run DRAIN_CAP_HOURS=24; expect_fail $? "125m is not enough"
 expect_not_called '^kubectl drain' "no drain"
 
 echo "a node someone cordoned by hand, with no drain on record, gets a whole cap"

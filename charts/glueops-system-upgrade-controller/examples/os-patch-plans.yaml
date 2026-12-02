@@ -27,7 +27,7 @@ spec:
   concurrency: 1
   exclusive: true                # no other Plan's Job on a node while this one patches it
   # The last resort for a Job that hangs. A node needs at most: the etcd wait (2h in each of up
-  # to 4 attempts) + DRAIN_CAP_HOURS + its last call and final sweep (20m) + etcd again (2h) +
+  # to 4 attempts) + DRAIN_CAP_HOURS + its last call (10m) + etcd again (2h) +
   # apt and the reboot (2h): about a day and a half here. 9d leaves room for a person to notice a
   # hanging node first. cluster: with another cap, keep above DRAIN_CAP_HOURS + 1d.
   jobActiveDeadlineSecs: 777600
@@ -62,7 +62,7 @@ spec:
     envs:
       # cluster: the hard cap. For this long the drain honours PodDisruptionBudgets and gives each
       # pod its own terminationGracePeriodSeconds. Then budgets no longer count, what is left gets
-      # 10 more minutes, and after that nothing is waited for. Two settings follow the cap:
+      # 10 more minutes, and after that the reboot ends what is left. Two settings follow the cap:
       # jobActiveDeadlineSecs, and the chart value osPatch.prometheusRule.cordonedFor.
       # Whole hours, at least 1.
       - {name: DRAIN_CAP_HOURS, value: "24"}

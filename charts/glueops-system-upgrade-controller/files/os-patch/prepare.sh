@@ -6,8 +6,9 @@
 #      it has started finishes, at whatever hour.
 #   2. The drain, with a hard cap. For DRAIN_CAP_HOURS it is a normal drain: PodDisruptionBudgets
 #      are honoured and each pod has its own terminationGracePeriodSeconds. Then a last call
-#      without budgets. Then nothing is waited for: a pod that is already shutting down is passed
-#      over (the reboot ends it) and anything else is removed at once. The Plan itself only
+#      without budgets. Then nothing more is waited for: what is still shutting down ends with the
+#      reboot. Nothing is deleted without a grace period: that would remove a pod's record while
+#      its process still runs, and let a StatefulSet start a second copy. The Plan itself only
 #      cordons: the whole drain is here, so that a node that is already patched is not drained.
 #   3. etcd and the control planes again: a long drain makes the first check old.
 set -u
@@ -130,9 +131,7 @@ capped_drain() {
   done
   echo "cap reached: budgets no longer count, and what is left has ${LAST_CALL_MINUTES}m"
   drain --disable-eviction --timeout="${LAST_CALL_MINUTES}m" && return 0
-  echo "still not empty: no more waiting"
-  drain --disable-eviction --grace-period=0 --skip-wait-for-delete-timeout=60 --timeout=10m ||
-    echo "the node could not be emptied completely: the reboot ends what is left"
+  echo "still not empty: no more waiting, the reboot ends what is left"
 }
 
 # 1. The gate.
@@ -147,11 +146,10 @@ fi
 cap_end=$(( began + DRAIN_CAP_HOURS * 3600 ))
 
 # A Job killed by its deadline in the middle of apt is the worst place to stop. What is still
-# needed: the rest of the cap, the last call, the final sweep (10m), the second etcd wait,
-# and 2h for apt and the reboot.
+# needed: the rest of the cap, the last call, the second etcd wait, and 2h for apt and the reboot.
 cap_left=$(( cap_end - $(date +%s) ))
 [ "$cap_left" -gt 0 ] || cap_left=0
-BUDGET_MINUTES=$(( cap_left / 60 + LAST_CALL_MINUTES + 10 + ETCD_WAIT_MINUTES + 120 ))
+BUDGET_MINUTES=$(( cap_left / 60 + LAST_CALL_MINUTES + ETCD_WAIT_MINUTES + 120 ))
 until left=$(job_seconds_left); do
   echo "could not read this Job's deadline, retrying in 60s"
   sleep 60

@@ -230,8 +230,8 @@ started finishes, whatever the hour:
   Plan, not at the next window (see [When a Job fails](#when-a-job-fails)).
 - The run after the reboot waits for nothing (the `done-*` marker): the node is uncordoned at once.
 
-To keep everything inside a quiet period, make the window shorter than that period by the cap + 5h
-(the etcd waits, the last call, apt and the reboot), or pause the Plan.
+To keep everything inside a quiet period, make the window shorter than that period by the cap + 7h
+(two etcd waits of up to 2h, the last call, apt and the reboot), or pause the Plan.
 
 ## Long-running workloads
 
@@ -246,9 +246,8 @@ node that is already patched is never drained again.
    minutes.
 2. **At the cap: a last call** of 10 minutes (fixed). Budgets no longer count. A pod a budget was still
    protecting gets `SIGTERM` now and its own grace period, at most the last call.
-3. **Then nothing is waited for.** A pod that is already shutting down is passed over, and
-   anything else is removed at once. etcd is checked once more, apt runs, and the reboot ends
-   whatever is still running.
+3. **Then nothing more is waited for.** Everything left on the node is shutting down by now.
+   etcd is checked once more, apt runs, and the reboot ends whatever is still running.
 
 So a budget, or a long grace period, protects a workload for `DRAIN_CAP_HOURS` and no longer.
 
@@ -262,8 +261,9 @@ So a budget, or a long grace period, protects a workload for `DRAIN_CAP_HOURS` a
   cap completes its Job; one cut off at the cap counts as failed.
 - **A pod that exits on `SIGTERM` straight away** is not protected by its grace period.
 - **A pod still shutting down after the last call is left to the reboot**, which comes minutes
-  later: the cap, the last call and apt are all the time it gets (seen on a real cluster: a Job
-  pod with a 2h grace period was passed over by the drain step and ended with the reboot).
+  later: the cap, the last call and apt are all the time it gets. It is never deleted without its
+  grace period: that would remove its record while its process still runs, and let a StatefulSet
+  start a second copy elsewhere.
 - **A slow drain holds up the round**, since nodes go one at a time. With short windows and pods
   that take long to shut down, expect about one such node per window.
 - **Control-plane nodes are drained the same way.** The static pods (etcd, the API server) are not

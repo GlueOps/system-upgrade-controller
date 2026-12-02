@@ -44,6 +44,20 @@ expect_called '^reboot' "reboots, although no package changed"
 [ "$(cat "$MARK" 2>/dev/null)" = boot-1 ] && ok "the marker holds the boot it was written in" || bad "the marker holds the boot it was written in"
 [ ! -e "$MARK.new" ] && ok "and was written in one step" || bad "and was written in one step"
 
+echo "on a node with Docker, its packages are held too; and the state directory need not exist"
+setup; printf 'docker-ce\ndocker-ce-cli\ndocker-buildx-plugin\ndocker-compose-plugin\ndocker-ce-rootless-extras\n' >> "$T/installed"
+rm -rf /var/lib/system-upgrade; run; rc=$?
+expect_rc "$rc" 0 "exits 0 on a node that was never patched"
+for p in docker-ce docker-ce-cli docker-buildx-plugin docker-compose-plugin docker-ce-rootless-extras; do
+  expect_called "^apt-mark hold $p\$" "holds $p"
+done
+
+echo "a step that keeps failing is tried RETRIES times, then fails the run"
+setup; echo 99 > "$T/fail/dpkg"; run RETRIES=10; rc=$?
+expect_fail "$rc" "fails"
+[ "$(grep -c '^dpkg ' "$T/calls")" = 10 ] && ok "after 10 tries" || bad "after 10 tries (got $(grep -c '^dpkg ' "$T/calls"))"
+expect_not_called '^apt-get' "and nothing is patched"
+
 echo "a hold that cannot be set stops the run before apt upgrades anything"
 setup; echo 99 > "$T/fail/apt-mark"; run RETRIES=2; rc=$?
 expect_fail "$rc" "fails"
