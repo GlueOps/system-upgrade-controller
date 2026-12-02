@@ -253,10 +253,12 @@ If it is intended, update SHA256SUMS in the same commit and say so in the PR."
     [ -n "${cap}" ] && [ -n "${timeout}" ] && [ -n "${budget}" ] || die "could not read the workers Plan's gracePeriod, drain timeout or DISRUPTION_BUDGET_MINUTES"
     [ "$((timeout * 3600))" = "$((cap + 3600))" ] || die "the workers Plan's drain.timeout should be its gracePeriod + 1h"
     [ "${budget}" = "$((timeout * 60 + 120))" ] || die "the workers Plan's DISRUPTION_BUDGET_MINUTES should be its drain.timeout + 2h"
-    for deadline in $(sed -n 's/^  jobActiveDeadlineSecs: \([0-9]*\)$/\1/p' "${plans}"); do
+    local deadlines=0
+    for deadline in $(sed -n 's/^  jobActiveDeadlineSecs: \([0-9][0-9]*\) *\(#.*\)\{0,1\}$/\1/p' "${plans}"); do
         [ "${deadline}" -ge "$((7 * 86400 + timeout * 3600 + 8 * 3600))" ] || die "jobActiveDeadlineSecs ${deadline} is below 7d + the workers Plan's drain.timeout + 8h"
+        deadlines=$((deadlines + 1))
     done
-    [ "$(sed -n 's/^  jobActiveDeadlineSecs: .*/x/p' "${plans}" | wc -l)" = 2 ] || die "both example Plans should set jobActiveDeadlineSecs"
+    [ "${deadlines}" = 2 ] || die "both example Plans should set jobActiveDeadlineSecs to a number"
     grep -qx '    disableEviction: true' "${plans}" || die "the workers Plan should set drain.disableEviction: the runbook says no budget can stop a worker"
     [ "$(sed -n 's/^    cordonedFor: \([0-9]*\)d$/\1/p' "${CHART}/values.yaml")" -ge "$(((timeout + 2 + 23) / 24))" ] || die "osPatch.prometheusRule.cordonedFor in values.yaml is below the workers Plan's drain.timeout + 2h"
     expect "the cordoned alert's time is a value" "for: 3d" "${values[@]}" --set osPatch.prometheusRule.cordonedFor=3d

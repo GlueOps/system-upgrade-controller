@@ -68,8 +68,8 @@ round seems late.
    kubectl -n $NS get jobs
    kubectl -n $NS logs job/<job> --all-containers --prefix
    ```
-   Usual causes: a pod that is still there when `drain.timeout` runs out (`drain`: "global timeout
-   reached" or "context deadline exceeded", depending on the kubectl version), a window `window.sh` can't read,
+   Usual causes: a pod that is still there when `drain.timeout` runs out (the `drain` log ends with a timeout
+   error; its wording depends on the kubectl version), a window `window.sh` can't read,
    such as a 12h time or an unknown time zone (`prepare`), too little time left before the Job
    deadline (`prepare`, raise `jobActiveDeadlineSecs`), a PodDisruptionBudget blocking the drain of a control-plane node
    (`drain`), etcd or a control plane unhealthy (`prepare`), apt or the
@@ -180,7 +180,7 @@ every check, so an edit applies to a node already waiting. The time zone comes f
 ## Long-running workloads
 
 Nothing waits for a workload to finish before the drain starts. The drain sends every pod on the
-node `SIGTERM` at once, waits, and kills what is still running after `drain.gracePeriod` in the
+node, apart from DaemonSet and static pods, `SIGTERM` at once, waits, and kills what is still running after `drain.gracePeriod` in the
 workers Plan: 24 hours in the example. That is the hard cap, set per cluster.
 
 - **The cap replaces each pod's own `terminationGracePeriodSeconds`**, in both directions. A pod
@@ -198,7 +198,9 @@ workers Plan: 24 hours in the example. That is the hard cap, set per cluster.
 - **A Job that should not be restarted elsewhere needs `podReplacementPolicy: Failed`.** Without
   it Kubernetes creates a replacement pod as soon as the old one starts shutting down and counts
   the old one as failed, even when it then finishes cleanly. With it, a pod that exits 0 before the
-  cap completes its Job; one killed at the cap counts as failed.
+  cap completes its Job; one killed at the cap counts as failed. Because pods are deleted, not
+  evicted, they get no `DisruptionTarget` condition: a `podFailurePolicy` that ignores that
+  condition does not apply, and the pod counts against the Job's `backoffLimit`.
 - **If a drain still runs out of `drain.timeout`** (a pod stuck terminating, for example on a
   volume that will not detach), that attempt fails and the next one starts from `prepare`, which
   waits for the window. Until then the node is cordoned and keeps the lock, so both Plans stop, the
