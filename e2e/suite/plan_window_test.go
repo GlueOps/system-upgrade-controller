@@ -480,7 +480,6 @@ var _ = Describe("Plan Window", Label("window"), func() {
 				return 0, err
 			}
 			if !strings.Contains(resolved.GetMessage(held), "Holding") {
-				seen = ""
 				return 0, nil
 			}
 			if held.ResourceVersion != seen {

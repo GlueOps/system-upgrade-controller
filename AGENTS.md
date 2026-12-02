@@ -337,7 +337,7 @@ Resync report checklist:
   Prometheus' `{{ $labels.x }}` needs no escaping.
 - GlueKube OS patching (scripts Secret, its two roles, alerts) is in the chart behind `osPatch.*`.
   GlueOps installs it in namespace `glueops-core-system-upgrade-controller`; it renders in any namespace
-  (a chart user asked, 2026-12-02), where the workers Plan must set `SUC_NAMESPACE`, because
+  (a chart user asked, 2026-12-02), where the workers Plan must set `SUC_NAMESPACE` (the example Plan takes it from the pod's namespace), because
   `wait-for-jobs.sh` defaults to GlueOps' namespace and the scripts are not changed for this. The scripts were taken unchanged from
   GlueOps/old-system-upgrade-controller at `a6a938f`, which is what was deployed, so moving a cluster to
   the chart starts no round. `window.sh` is redundant with the patched controller but stays until it is

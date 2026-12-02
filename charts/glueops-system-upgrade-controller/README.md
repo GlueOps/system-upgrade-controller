@@ -75,10 +75,10 @@ leave the switch off, or the whole install or Argo CD sync fails.
 
 - GlueOps installs the release in namespace `glueops-core-system-upgrade-controller`, and the example
   Plans are written for it. Any other namespace works, and the alerts follow the release's namespace,
-  but **the workers Plan must then set `SUC_NAMESPACE` to that namespace** (it is in the example Plan's
-  `prepare.envs`). The wait script uses it to ignore the patch Job's own pod; with the wrong value
-  every worker stays cordoned for `WAIT_TIMEOUT_HOURS` and then fails. The Plans' `namespace` changes
-  too, and `serviceAccountName` if `serviceAccount.name` differs.
+  with the example Plans' `namespace` changed, and `serviceAccountName` if `serviceAccount.name`
+  differs. Keep the `SUC_NAMESPACE` entry in the workers Plan's `prepare.envs`: it gives the wait
+  script the Job's namespace, so it can ignore the patch Job's own pod. Without it, outside GlueOps'
+  namespace, the first worker stays cordoned for `WAIT_TIMEOUT_HOURS`, fails, and the Plan stops.
 - [examples/os-patch-values.yaml](examples/os-patch-values.yaml) is the full set of values GlueOps
   deploys with. With it the chart renders the same objects as GlueOps' kustomize deployment:
   [examples/os-patch-rendered.yaml](examples/os-patch-rendered.yaml), which CI keeps in step.
