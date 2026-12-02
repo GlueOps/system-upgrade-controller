@@ -5,7 +5,10 @@ Ubuntu OS patching for GlueKube clusters, run inside the cluster by the
 
 Control-plane nodes go one at a time, and only while etcd and every control plane are healthy. Each
 worker is cordoned first, then waits for its Job pods to finish (up to 40h by default) before it is
-drained. Then apt runs on the host, and the node reboots whenever apt changed anything.
+drained. Then apt runs on the host, and the node reboots whenever apt changed anything. The example
+Plans run a full `apt-get dist-upgrade` (`PATCH_MODE=full`) and keep the Kubernetes and container
+runtime packages out of it with `HOLD_PACKAGES`; `PATCH_MODE=security` limits a round to Ubuntu's
+security updates.
 
 - No node starts outside the Plan's `window` (see [The window](#the-window)).
 - Only one node is down at a time across **both** Plans (see [One node at a time](#one-node-at-a-time)).

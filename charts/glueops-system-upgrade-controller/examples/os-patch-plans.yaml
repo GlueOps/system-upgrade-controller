@@ -64,8 +64,13 @@ spec:
     command: ["chroot", "/host"]
     args: ["sh", "/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts/upgrade.sh"]
     envs:
-      - {name: PATCH_MODE, value: "security"}   # cluster: security (unattended-upgrade, security pockets only) | full (dist-upgrade)
-      - {name: HOLD_PACKAGES, value: ""}        # cluster: extra holds, space-separated
+      # full: apt-get dist-upgrade, every pending update from every repository on the node.
+      # security: unattended-upgrade, Ubuntu's security pockets only.
+      - {name: PATCH_MODE, value: "full"}
+      # Never upgraded by a patch round. The script does not hold these itself, and a dist-upgrade
+      # takes whatever is not held, so they are listed here. cluster: add your own, space-separated.
+      - name: HOLD_PACKAGES
+        value: "kubeadm kubelet kubectl containerd.io docker-ce docker-ce-cli docker-buildx-plugin docker-compose-plugin"
 ---
 # Workers, one at a time: cordon, wait for Job pods, drain, patch, reboot if needed.
 apiVersion: upgrade.cattle.io/v1
@@ -121,5 +126,6 @@ spec:
     command: ["chroot", "/host"]
     args: ["sh", "/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts/upgrade.sh"]
     envs:
-      - {name: PATCH_MODE, value: "security"}   # cluster: same as the masters Plan
-      - {name: HOLD_PACKAGES, value: ""}        # cluster
+      - {name: PATCH_MODE, value: "full"}       # same as the masters Plan
+      - name: HOLD_PACKAGES                     # same as the masters Plan
+        value: "kubeadm kubelet kubectl containerd.io docker-ce docker-ce-cli docker-buildx-plugin docker-compose-plugin"
