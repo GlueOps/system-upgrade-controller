@@ -56,7 +56,8 @@ spec:
     force: true
     ignoreDaemonSets: true
     # This step runs after the capped drain in prepare and does not wait for what that left
-    # behind: budgets do not count, and whatever is still there is removed with no grace period.
+    # behind: budgets do not count, a pod that is already shutting down is passed over (the
+    # reboot ends it), and anything else is removed at once.
     disableEviction: true
     gracePeriod: 0
     skipWaitForDeleteTimeout: 60

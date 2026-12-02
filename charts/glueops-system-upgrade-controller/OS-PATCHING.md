@@ -229,8 +229,9 @@ step.
    minutes.
 2. **At the cap: a last call** of 10 minutes. Budgets no longer count. A pod a budget was still
    protecting gets `SIGTERM` now and its own grace period, at most the last call.
-3. **Then nothing is waited for.** etcd is checked once more, the Plan's `drain` step removes
-   whatever is left, with no grace period, apt runs, and the node reboots.
+3. **Then nothing is waited for.** etcd is checked once more. The Plan's `drain` step passes over
+   pods that are already shutting down and removes anything else at once. apt runs, and the
+   reboot ends whatever is still running.
 
 So a budget, or a long grace period, protects a workload for `DRAIN_CAP_HOURS` and no longer.
 
@@ -242,8 +243,9 @@ So a budget, or a long grace period, protects a workload for `DRAIN_CAP_HOURS` a
   the old one as failed, even when it then finishes cleanly. With it, a pod that exits 0 before the
   cap completes its Job; one cut off at the cap counts as failed.
 - **A pod that exits on `SIGTERM` straight away** is not protected by its grace period.
-- **A pod still there after the last call is removed without a grace period.** Do not count on it
-  outliving the cap: at the latest it ends with the reboot, minutes later.
+- **A pod still shutting down after the last call is left to the reboot**, which comes minutes
+  later: the cap, the last call and apt are all the time it gets (seen on a real cluster: a Job
+  pod with a 2h grace period was passed over by the drain step and ended with the reboot).
 - **A slow drain holds up the round**, since nodes go one at a time. With short windows and pods
   that take long to shut down, expect about one such node per window.
 - **Control-plane nodes are drained the same way.** The static pods (etcd, the API server) are not
