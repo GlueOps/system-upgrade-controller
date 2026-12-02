@@ -139,8 +139,13 @@ spec:
       - {name: DISRUPTION_BUDGET_MINUTES, value: "1580"}
     args:
       - |
+        case "$DRAIN_CAP_HOURS" in
+          ''|*[!0-9]*) echo "DRAIN_CAP_HOURS must be a whole number of hours, got '$DRAIN_CAP_HOURS'"; exit 1 ;;
+        esac
         # window, etcd and the lock, as on a control-plane node
         sh /host/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts/check-etcd.sh || exit 1
+        # the run after the reboot: upgrade.sh left this file, and there is nothing to drain
+        [ -f "/host/var/lib/system-upgrade/done-${SYSTEM_UPGRADE_PLAN_NAME}-${SYSTEM_UPGRADE_PLAN_LATEST_HASH}" ] && exit 0
         # the controller's own pods are left alone, as in its drain step
         drain() {
           kubectl drain "$SYSTEM_UPGRADE_NODE_NAME" --pod-selector='!upgrade.cattle.io/controller' \

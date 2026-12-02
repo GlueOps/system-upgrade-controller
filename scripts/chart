@@ -266,6 +266,8 @@ If it is intended, update SHA256SUMS in the same commit and say so in the PR."
     [ -s "${OUT}/check/capped-drain.sh" ] && sh -n "${OUT}/check/capped-drain.sh" || die "the workers Plan's prepare script is missing or does not parse"
     grep -qF 'drain --timeout="${left}s" && exit 0' "${OUT}/check/capped-drain.sh" && grep -qF 'end=$(( $(date +%s) + DRAIN_CAP_HOURS * 3600 ))' "${OUT}/check/capped-drain.sh" ||
         die "the workers Plan's first drain should stop at DRAIN_CAP_HOURS: without a timeout a budget holds a node for ever"
+    grep -q '^sh /host/run/.*/check-etcd\.sh || exit 1$' "${OUT}/check/capped-drain.sh" ||
+        die "the workers Plan's prepare script should run check-etcd.sh first and stop if it fails"
     grep -qF 'drain --disable-eviction --timeout="$DRAIN_LAST_CALL" && exit 0' "${OUT}/check/capped-drain.sh" ||
         die "the workers Plan's last call should ignore budgets and stop at DRAIN_LAST_CALL"
     [ "$(sed -n 's/^    cordonedFor: \([0-9]*\)d$/\1/p' "${CHART}/values.yaml")" -ge "$(((cap + 3 + 23) / 24))" ] || die "osPatch.prometheusRule.cordonedFor in values.yaml is below the workers Plan's DRAIN_CAP_HOURS + 3h"
