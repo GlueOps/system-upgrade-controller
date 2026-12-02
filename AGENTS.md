@@ -353,8 +353,8 @@ Resync report checklist:
 - The example workers Plan does not wait for Job pods before the drain (owner's choice, 2026-12-02): it
   runs `check-etcd.sh` like the control-plane Plan. Long-running work gets a hard cap instead,
   `drain.gracePeriod` (24h, per cluster), with `drain.disableEviction` so that no PodDisruptionBudget
-  can stop a round. `wait-for-jobs.sh` stays in the Secret, unused by the examples, because removing a
-  script starts a patch round. Tested on k3d (Kubernetes 1.35, kubectl 1.30) with seconds for hours:
+  can stop a worker (the control-plane Plan still evicts). `wait-for-jobs.sh` stays in the Secret, unused by the examples, because removing a
+  script starts a patch round. Tested on k3d (Kubernetes 1.35; the cap and the bypass with kubectl 1.30 and 1.35.6) with seconds for hours:
   the cap kills a pod with a longer grace period and lengthens a shorter one (accepted);
   `drain.skipWaitForDeleteTimeout` does not cut a wait short; a budget that allows nothing is bypassed;
   a Job needs `podReplacementPolicy: Failed` not to be restarted elsewhere. Not tested:

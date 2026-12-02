@@ -72,5 +72,9 @@ subjects:
 {{- end }}
 {{- if .Values.osPatch.prometheusRule.enabled }}
 ---
-{{ .Files.Get "files/os-patch/prometheusrule.yaml" | replace "glueops-core-system-upgrade-controller" .Release.Namespace }}
+{{- $for := .Values.osPatch.prometheusRule.cordonedFor | toString }}
+{{- if not (regexMatch "^[0-9]+[mhd]$" $for) }}
+{{- fail (printf "\n\nosPatch.prometheusRule.cordonedFor must be a number and m, h or d, for example 2d, got %q" $for) }}
+{{- end }}
+{{ .Files.Get "files/os-patch/prometheusrule.yaml" | replace "glueops-core-system-upgrade-controller" .Release.Namespace | replace "for: 2d" (printf "for: %s" $for) | replace "for more than 2d" (printf "for more than %s" $for) }}
 {{- end }}

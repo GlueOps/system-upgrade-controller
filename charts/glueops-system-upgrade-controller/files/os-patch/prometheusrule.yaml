@@ -23,7 +23,8 @@ spec:
 
         # Catches what the alert above can't: a Job deleted before anyone looked, or a node
         # that never came back. A node is cordoned for its drain (up to the workers Plan's
-        # drain.timeout, 25h in the example), apt and the reboot, so a normal one stays under 2d.
+        # drain.timeout, 25h in the example), apt and the reboot. The time here is the chart's
+        # osPatch.prometheusRule.cordonedFor: keep it above that drain.timeout + 2h.
         - alert: OSPatchNodeCordonedTooLong
           expr: |
             kube_node_spec_unschedulable == 1
@@ -31,8 +32,9 @@ spec:
           labels:
             severity: warning
           annotations:
-            summary: "Node {{ $labels.node }} has been cordoned for more than 2 days"
+            summary: "Node {{ $labels.node }} has been cordoned for more than 2d"
             description: >-
-              Possibly left behind by a failed or deleted OS patch Job.
+              Possibly a drain that cannot finish, a node that did not come back, or a failed or
+              deleted OS patch Job.
               See
               https://github.com/GlueOps/system-upgrade-controller/blob/main/charts/glueops-system-upgrade-controller/OS-PATCHING.md#when-a-job-fails

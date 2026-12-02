@@ -120,9 +120,9 @@ spec:
     # starts and is killed this long after, whatever its own terminationGracePeriodSeconds says:
     # a longer one is cut, and a shorter one is LENGTHENED, so a pod that ignores SIGTERM holds the
     # node for the whole cap. Four settings follow it: timeout below, DISRUPTION_BUDGET_MINUTES,
-    # both Plans' jobActiveDeadlineSecs, and the `for` of the OSPatchNodeCordonedTooLong alert.
+    # both Plans' jobActiveDeadlineSecs, and the chart value osPatch.prometheusRule.cordonedFor.
     gracePeriod: 86400
-    # Pods are deleted, not evicted, so a PodDisruptionBudget cannot stop a patch round.
+    # Pods are deleted, not evicted, so a PodDisruptionBudget cannot stop a worker.
     disableEviction: true
     # cluster: gracePeriod + 1h. How long the drain waits for the pods to be gone.
     timeout: 25h

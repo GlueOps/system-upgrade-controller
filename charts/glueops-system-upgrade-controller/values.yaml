@@ -58,3 +58,6 @@ osPatch:
   enabled: false
   prometheusRule:
     enabled: false         # alerts; only where the PrometheusRule CRD exists, or the install fails
+    # How long a node may stay cordoned before OSPatchNodeCordonedTooLong fires. Keep it above the
+    # workers Plan's drain.timeout + 2h.
+    cordonedFor: 2d

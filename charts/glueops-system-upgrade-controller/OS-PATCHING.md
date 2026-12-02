@@ -4,8 +4,8 @@ Ubuntu OS patching for GlueKube clusters, run inside the cluster by the
 [GlueOps fork](../../README.md#glueops-fork) of system-upgrade-controller.
 
 Nodes go one at a time, and only while etcd and every control plane are healthy. A node is drained,
-and the drain waits for each evicted pod to finish within its own `terminationGracePeriodSeconds`
-(see [Long-running workloads](#long-running-workloads)). Then apt runs on the host, and the node reboots whenever apt changed anything. The example
+and on a worker the drain gives every pod up to a hard cap (24h in the example) to shut down, then
+kills it (see [Long-running workloads](#long-running-workloads)). Then apt runs on the host, and the node reboots whenever apt changed anything. The example
 Plans run a full `apt-get dist-upgrade` (`PATCH_MODE=full`) and keep the Kubernetes and container
 runtime packages out of it with `HOLD_PACKAGES`; `PATCH_MODE=security` limits a round to Ubuntu's
 security updates.
@@ -71,7 +71,7 @@ round seems late.
    Usual causes: a pod that is still there when `drain.timeout` runs out (`drain`: "global timeout
    reached" or "context deadline exceeded", depending on the kubectl version), a window `window.sh` can't read,
    such as a 12h time or an unknown time zone (`prepare`), too little time left before the Job
-   deadline (`prepare`, raise `jobActiveDeadlineSecs`), a PodDisruptionBudget blocking the drain
+   deadline (`prepare`, raise `jobActiveDeadlineSecs`), a PodDisruptionBudget blocking the drain of a control-plane node
    (`drain`), etcd or a control plane unhealthy (`prepare`), apt or the
    network failing (`upgrade`). On the node, `/var/log/apt/` and `/var/log/dpkg.log` (and `/var/log/unattended-upgrades/` with `PATCH_MODE=security`).
 2. **Fix the cause**, then choose one:
@@ -91,7 +91,7 @@ round seems late.
 3. Check the node ends up uncordoned and labelled `plan.upgrade.cattle.io/<plan>=<hash>`.
 
 **A node that does not come back from its reboot** fails nothing: its Job neither finishes nor fails,
-it keeps the lock, both Plans stop, and no alert fires for 2 days. Repair the node, or delete the
+it keeps the lock, both Plans stop, and no alert fires for 2 days (`osPatch.prometheusRule.cordonedFor`). Repair the node, or delete the
 Node object, which frees the lock and removes the Job.
 
 ## Day to day
@@ -189,10 +189,11 @@ workers Plan: 24 hours in the example. That is the hard cap, set per cluster.
   for the full cap. A pod that exits on `SIGTERM` is gone at once, as always.
 - **To change the cap**, change `drain.gracePeriod` and the settings that follow it:
   `drain.timeout` (cap + 1h), the workers Plan's `DISRUPTION_BUDGET_MINUTES` (timeout + 2h), both
-  Plans' `jobActiveDeadlineSecs`, and the `for` of the `OSPatchNodeCordonedTooLong` alert, which
-  must stay above the timeout + 2h.
-- **PodDisruptionBudgets are not honoured** (`drain.disableEviction`): pods are deleted, not
-  evicted, so no budget can stop a round. Replicas of one application that share a node go down
+  Plans' `jobActiveDeadlineSecs`, and the chart value `osPatch.prometheusRule.cordonedFor`, which must stay
+  above the timeout + 2h.
+- **PodDisruptionBudgets are not honoured on workers** (`drain.disableEviction`): pods are deleted,
+  not evicted, so no budget can stop a worker. The control-plane Plan still evicts, with a 30m
+  timeout, so a budget on a pod there fails that node's Job. Replicas of one application that share a node go down
   together.
 - **A Job that should not be restarted elsewhere needs `podReplacementPolicy: Failed`.** Without
   it Kubernetes creates a replacement pod as soon as the old one starts shutting down and counts
@@ -222,7 +223,7 @@ before its drain, every node takes the Lease `os-patch-lock` in the controller's
 - Who holds it: `kubectl -n $NS get lease os-patch-lock -o yaml`.
 
 A drain that waits for a pod to shut down holds the lock for that long, so no other node of either
-Plan starts meanwhile. With short windows and pods that use a long grace period, expect about one
+Plan starts meanwhile. With short windows and pods that take long to shut down, expect about one
 such node per window.
 
 Before the drain, the prepare script also checks that the Job has at least
