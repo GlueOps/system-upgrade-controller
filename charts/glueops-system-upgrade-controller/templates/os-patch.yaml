@@ -1,13 +1,8 @@
 {{- /*
 GlueKube OS patching: the scripts that GlueOps' Plans run, and the access those scripts need beyond
-upstream's roles. The scripts, the alerts and the Plans all name this namespace.
+upstream's roles. GlueOps installs it in namespace glueops-core-system-upgrade-controller; in any other
+namespace the workers Plan must set SUC_NAMESPACE (see the chart's README).
 */ -}}
-{{- $namespace := "glueops-core-system-upgrade-controller" }}
-{{- if or .Values.osPatch.enabled .Values.osPatch.prometheusRule.enabled }}
-{{- if ne .Release.Namespace $namespace }}
-{{- fail (printf "\n\nosPatch needs the release to be in namespace %s, not %s" $namespace .Release.Namespace) }}
-{{- end }}
-{{- end }}
 {{- if .Values.osPatch.enabled }}
 # Plans mount this Secret and hash its contents: any change to it, even one byte, starts a patch
 # round on every node. Argo CD must never prune or delete it while a Job could be running.
@@ -77,5 +72,5 @@ subjects:
 {{- end }}
 {{- if .Values.osPatch.prometheusRule.enabled }}
 ---
-{{ .Files.Get "files/os-patch/prometheusrule.yaml" }}
+{{ .Files.Get "files/os-patch/prometheusrule.yaml" | replace "glueops-core-system-upgrade-controller" .Release.Namespace }}
 {{- end }}

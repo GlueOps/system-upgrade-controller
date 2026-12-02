@@ -5,6 +5,10 @@
 # os-patch-scripts Secret and its roles). How to run rounds, pause and deal with a failed Job:
 # OS-PATCHING.md next to the chart's README.
 #
+# In a namespace other than glueops-core-system-upgrade-controller, change both Plans' namespace and
+# the workers Plan's SUC_NAMESPACE. serviceAccountName is the chart's serviceAccount.name. The paths
+# under /run are directories on the node and can stay.
+#
 # Editing a Plan while one of its Jobs runs can kill that Job in the middle of apt: read "Day to
 # day" in OS-PATCHING.md first.
 ---
@@ -110,6 +114,8 @@ spec:
       - {name: WAIT_TIMEOUT_HOURS, value: "40"}   # cluster: give up after this (node stays cordoned)
       - {name: POLL_SECONDS, value: "300"}
       - {name: BLOCKING_LABEL, value: "gluekube.io/drain-blocking"}   # <label>=true pods block too
+      # must be this Plan's namespace: the script ignores pods there, or it would wait for itself
+      - {name: SUC_NAMESPACE, value: "glueops-core-system-upgrade-controller"}
   upgrade:
     image: ubuntu:24.04
     command: ["chroot", "/host"]
