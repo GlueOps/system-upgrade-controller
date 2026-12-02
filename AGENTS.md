@@ -347,8 +347,8 @@ Resync report checklist:
 - The example Plans patch with `PATCH_MODE=full` (`apt-get dist-upgrade`), the owner's choice
   (2026-12-02), and list kubeadm, kubelet, kubectl, containerd.io and the Docker packages in
   `HOLD_PACKAGES`, because `upgrade.sh` protects those from being un-held but does not hold them (CI
-  checks the list against the script's). `cri-tools` and `kubernetes-cni` are not listed: a pkgs.k8s.io
-  minor repository carries one version of each.
+  checks the list against the script's). `cri-tools` and `kubernetes-cni` are not listed: within a pkgs.k8s.io
+  minor repository they only get small bumps, and kubeadm's own instructions do not hold them either.
 - When `apt-get update` cannot reach a repository, the Job fails after its retries and the node stays
   cordoned until a person recovers it. The owner accepts this (2026-12-02).
 - Test builds (`sha-*` images, `0.0.0-sha-*` charts) are deleted after 5 days by `cleanup.yml`, using
