@@ -180,21 +180,21 @@ every check, so an edit applies to a node already waiting. The time zone comes f
 ## Long-running workloads
 
 Nothing waits for a workload to finish before a worker's drain starts. The drain itself is patient,
-up to a hard cap that is set per cluster: `DRAIN_CAP` in the workers Plan's `prepare.envs`, 24h in
+up to a hard cap that is set per cluster: `DRAIN_CAP_HOURS` in the workers Plan's `prepare.envs`, 24h in
 the example. It has three stages; the first two are a few lines of shell in the Plan's `prepare`,
 after `check-etcd.sh`, and the third is the Plan's `drain`.
 
-1. **Up to `DRAIN_CAP`: a normal drain.** PodDisruptionBudgets are honoured, so replicas leave as
+1. **For `DRAIN_CAP_HOURS`: a normal drain**, started again if it fails early. PodDisruptionBudgets are honoured, so replicas leave as
    their replacements become ready. Each evicted pod gets `SIGTERM` and its own
    `terminationGracePeriodSeconds`. A node with nothing slow on it is done in minutes.
 2. **At the cap: a last call** of `DRAIN_LAST_CALL` (10m). Budgets no longer count. A pod a budget
    was still protecting gets `SIGTERM` now and its own grace period, at most the last call.
-3. **Then the node is emptied.** Whatever is left is removed without more time (`drain.gracePeriod:
-   0`), apt runs, and the reboot ends anything that is still running.
+3. **Then nothing is waited for.** The Plan's `drain` step passes over pods that are already
+   shutting down and removes anything else at once, and apt runs.
 
-So a budget, or a long grace period, protects a workload for `DRAIN_CAP` and no longer.
+So a budget, or a long grace period, protects a workload for `DRAIN_CAP_HOURS` and no longer.
 
-- **To change the cap**, change `DRAIN_CAP` and the settings that follow it: the workers Plan's
+- **To change the cap**, change `DRAIN_CAP_HOURS` and the settings that follow it: the workers Plan's
   `DISRUPTION_BUDGET_MINUTES`, both Plans' `jobActiveDeadlineSecs` (the comments in
   `examples/os-patch-plans.yaml` give the sums), and the chart value
   `osPatch.prometheusRule.cordonedFor`, which must stay above the cap + 3h.
@@ -203,8 +203,10 @@ So a budget, or a long grace period, protects a workload for `DRAIN_CAP` and no 
   the old one as failed, even when it then finishes cleanly. With it, a pod that exits 0 before the
   cap completes its Job; one cut off at the cap counts as failed.
 - **A pod that exits on `SIGTERM` straight away** is not protected by its grace period.
-- **A pod cut off at the cap is not killed at that moment.** Its object is removed so the node can
-  be patched; the process ends when it finishes or at the reboot, whichever comes first.
+- **A pod cut off at the cap is not killed at that moment.** The patch goes ahead under it, and it
+  ends when it finishes, when its own grace period is over, or at the reboot, whichever comes
+  first. When apt changes nothing there is no reboot, and the node goes back into service with
+  that pod still shutting down on it.
 - **Control-plane nodes** are drained by the controller's plain drain step: budgets honoured, each
   pod's own grace period, and a 30m `drain.timeout` that fails the Job when it runs out.
 - **If a worker's Job fails in `prepare` during the drain** (the pod is evicted or the node goes

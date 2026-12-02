@@ -247,20 +247,28 @@ If it is intended, update SHA256SUMS in the same commit and say so in the PR."
     echo "ok: the example Plans hold every package upgrade.sh protects"
     # the cap and what follows it are set by hand
     local cap last budget deadline deadlines=0
-    cap=$(sed -n 's/^      - {name: DRAIN_CAP, value: "\([0-9][0-9]*\)h"}$/\1/p' "${plans}")
+    cap=$(sed -n 's/^      - {name: DRAIN_CAP_HOURS, value: "\([0-9][0-9]*\)"}$/\1/p' "${plans}")
     last=$(sed -n 's/^      - {name: DRAIN_LAST_CALL, value: "\([0-9][0-9]*\)m"}$/\1/p' "${plans}")
     budget=$(sed -n 's/^      - {name: DISRUPTION_BUDGET_MINUTES, value: "\([0-9][0-9]*\)"}$/\1/p' "${plans}")
-    [ -n "${cap}" ] && [ -n "${last}" ] && [ -n "${budget}" ] || die "could not read the workers Plan's DRAIN_CAP (hours), DRAIN_LAST_CALL (minutes) or DISRUPTION_BUDGET_MINUTES"
+    [ -n "${cap}" ] && [ -n "${last}" ] && [ -n "${budget}" ] || die "could not read the workers Plan's DRAIN_CAP_HOURS, DRAIN_LAST_CALL (minutes) or DISRUPTION_BUDGET_MINUTES"
     grep -qx '    timeout: 10m' "${plans}" || die "the workers Plan's drain.timeout should be 10m: DISRUPTION_BUDGET_MINUTES counts on it"
-    [ "${budget}" = "$((cap * 60 + last + 10 + 120))" ] || die "the workers Plan's DISRUPTION_BUDGET_MINUTES should be DRAIN_CAP + DRAIN_LAST_CALL + drain.timeout + 2h"
+    [ "${budget}" = "$((cap * 60 + last + 10 + 120))" ] || die "the workers Plan's DISRUPTION_BUDGET_MINUTES should be DRAIN_CAP_HOURS + DRAIN_LAST_CALL + drain.timeout + 2h"
     for deadline in $(sed -n 's/^  jobActiveDeadlineSecs: \([0-9][0-9]*\) *\(#.*\)\{0,1\}$/\1/p' "${plans}"); do
-        [ "${deadline}" -ge "$((7 * 86400 + cap * 3600 + 9 * 3600))" ] || die "jobActiveDeadlineSecs ${deadline} is below 7d + the workers Plan's DRAIN_CAP + 9h"
+        [ "${deadline}" -ge "$((7 * 86400 + cap * 3600 + 9 * 3600))" ] || die "jobActiveDeadlineSecs ${deadline} is below 7d + the workers Plan's DRAIN_CAP_HOURS + 9h"
         deadlines=$((deadlines + 1))
     done
     [ "${deadlines}" = 2 ] || die "both example Plans should set jobActiveDeadlineSecs to a number"
     grep -qx '    disableEviction: true' "${plans}" || die "the workers Plan's drain step should set disableEviction: after the cap no budget counts"
-    grep -qx '    gracePeriod: 0' "${plans}" || die "the workers Plan's drain step should not wait: gracePeriod 0"
-    [ "$(sed -n 's/^    cordonedFor: \([0-9]*\)d$/\1/p' "${CHART}/values.yaml")" -ge "$(((cap + 3 + 23) / 24))" ] || die "osPatch.prometheusRule.cordonedFor in values.yaml is below the workers Plan's DRAIN_CAP + 3h"
+    grep -qx '    gracePeriod: 0' "${plans}" && grep -qx '    skipWaitForDeleteTimeout: 60' "${plans}" ||
+        die "the workers Plan's drain step should not wait: gracePeriod 0 and skipWaitForDeleteTimeout 60"
+    # the capped drain is shell inside the Plan: it must parse, and keep its two limits
+    awk '/^      - \|$/ {found = 1; next} found && /^        / {print substr($0, 9); next} found {exit}' "${plans}" >"${OUT}/check/capped-drain.sh"
+    [ -s "${OUT}/check/capped-drain.sh" ] && sh -n "${OUT}/check/capped-drain.sh" || die "the workers Plan's prepare script is missing or does not parse"
+    grep -qF 'drain --timeout="${left}s" && exit 0' "${OUT}/check/capped-drain.sh" && grep -qF 'end=$(( $(date +%s) + DRAIN_CAP_HOURS * 3600 ))' "${OUT}/check/capped-drain.sh" ||
+        die "the workers Plan's first drain should stop at DRAIN_CAP_HOURS: without a timeout a budget holds a node for ever"
+    grep -qF 'drain --disable-eviction --timeout="$DRAIN_LAST_CALL" && exit 0' "${OUT}/check/capped-drain.sh" ||
+        die "the workers Plan's last call should ignore budgets and stop at DRAIN_LAST_CALL"
+    [ "$(sed -n 's/^    cordonedFor: \([0-9]*\)d$/\1/p' "${CHART}/values.yaml")" -ge "$(((cap + 3 + 23) / 24))" ] || die "osPatch.prometheusRule.cordonedFor in values.yaml is below the workers Plan's DRAIN_CAP_HOURS + 3h"
     expect "the cordoned alert's time is a value" "for: 3d" "${values[@]}" --set osPatch.prometheusRule.cordonedFor=3d
     grep -qF "for more than 3d" "${OUT}/check/case.yaml" || die "the cordoned alert's summary should name osPatch.prometheusRule.cordonedFor"
     expect-failure "a cordonedFor that is not a duration" "osPatch.prometheusRule.cordonedFor must be" "${values[@]}" --set osPatch.prometheusRule.cordonedFor=soon

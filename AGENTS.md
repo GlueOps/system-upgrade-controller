@@ -351,14 +351,15 @@ Resync report checklist:
   checks the list against the script's). `cri-tools` and `kubernetes-cni` are not listed: within a pkgs.k8s.io
   minor repository they only get small bumps, and kubeadm's own instructions do not hold them either.
 - The example workers Plan does not wait for Job pods before the drain (owner's choice, 2026-12-02): it
-  runs `check-etcd.sh` like the control-plane Plan, then drains with a hard cap, `DRAIN_CAP` (24h, per
-  cluster): PodDisruptionBudgets and each pod's own grace period count until the cap, then a short last
-  call without budgets, then the controller's drain step empties the node with `gracePeriod: 0`. The
+  runs `check-etcd.sh` like the control-plane Plan, then drains with a hard cap, `DRAIN_CAP_HOURS` (24h, per
+  cluster): PodDisruptionBudgets and each pod's own grace period count until the cap (the drain is
+  started again if it fails before that), then a short last call without budgets, then the controller's
+  drain step, which does not wait (`gracePeriod: 0`, `skipWaitForDeleteTimeout`). The
   capped drain is a few lines of shell in the Plan's `prepare.args`, not a script in the Secret, so that
   it starts no patch round; `wait-for-jobs.sh` stays in the Secret, unused, for the same reason.
   Tested on k3d (Kubernetes 1.35, kubectl 1.35) with seconds for hours: a pod ignoring SIGTERM dies on
-  its own grace period, a budget that allows nothing holds until the cap, a pod with a longer grace
-  period is removed after the last call. Found on the way: `drain.gracePeriod` alone lengthens short
+  its own grace period, a budget that allows nothing holds until the cap, a Job pod with a longer grace
+  period is passed over after the last call and the patch goes ahead. Found on the way: `drain.gracePeriod` alone lengthens short
   grace periods, `drain.skipWaitForDeleteTimeout` does not cut a wait short, and a second delete with a
   shorter grace period does not stop a container that is already shutting down (only its object goes).
   A Job needs `podReplacementPolicy: Failed` not to be restarted elsewhere. Not tested:
