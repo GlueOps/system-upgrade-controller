@@ -51,7 +51,7 @@ namespace:
 # rendered as a template first (it can use .Release, .Values and so on).
 extraObjects: []
 
-# GlueKube OS patching: the os-patch-scripts Secret that GlueOps' Plans mount, and the roles its
+# GlueKube OS patching: the os-patch-scripts Secret that GlueOps' Plan mounts, and the role its
 # scripts need. See the README; it works in any namespace. examples/os-patch-values.yaml has the
 # full set of values GlueOps deploys with.
 osPatch:

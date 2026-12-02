@@ -1,7 +1,7 @@
 # The values GlueOps deploys the controller with for GlueKube OS patching, for a release in namespace
 # glueops-core-system-upgrade-controller. Set kubectl.image.tag per cluster.
 serviceAccount:
-  name: glueops-core-system-upgrade-controller   # the Plans' serviceAccountName
+  name: glueops-core-system-upgrade-controller   # the Plan's serviceAccountName
 
 kubectl:
   image:
@@ -21,7 +21,7 @@ config:
   # keep a failed Job and its logs for 7 days, so it can be seen and alerted on
   SYSTEM_UPGRADE_JOB_TTL_SECONDS_AFTER_FINISH: "604800"
 
-# Deleting the Namespace takes the Plans and any running Job with it.
+# Deleting the Namespace takes the Plan and any running Job with it.
 namespace:
   create: true
   annotations:

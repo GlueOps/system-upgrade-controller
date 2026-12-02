@@ -19,9 +19,6 @@ run() {
 
 echo "== shellcheck"
 docker run --rm --network none -v "${PWD}:/repo:ro" "${SHELLCHECK_IMAGE}" -s sh -S warning \
-    /repo/charts/glueops-system-upgrade-controller/files/os-patch/upgrade.sh \
-    /repo/charts/glueops-system-upgrade-controller/files/os-patch/check-etcd.sh \
-    /repo/charts/glueops-system-upgrade-controller/files/os-patch/prepare.sh \
-    /repo/charts/glueops-system-upgrade-controller/files/os-patch/window.sh
+    $(printf ' /repo/%s' charts/glueops-system-upgrade-controller/files/os-patch/*.sh)
 run "${UPGRADE_IMAGE}" upgrade.test.sh
 run "${PREPARE_IMAGE}" prepare.test.sh

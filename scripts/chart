@@ -230,7 +230,7 @@ check-os-patch() {
     ! grep -q PrometheusRule "${OUT}/check/case.yaml" || die "osPatch.prometheusRule.enabled=false should render no PrometheusRule"
 
     # the example Plan: what it runs exists, and the numbers that follow the cap agree
-    local plan="${CHART}/examples/os-patch-plans.yaml" cap last budget deadline
+    local plan="${CHART}/examples/os-patch-plans.yaml" cap deadline
     [ "$(grep -c '^kind: Plan$' "${plan}")" = 1 ] || die "the example should be one Plan: two Plans can take two nodes down together"
     grep -qx '  concurrency: 1' "${plan}" || die "the example Plan should patch one node at a time"
     for script in $(sed -n 's|.*/os-patch-scripts/\([a-z-]*\.sh\)"\].*|\1|p' "${plan}"); do
@@ -239,20 +239,15 @@ check-os-patch() {
     grep -q '/os-patch-scripts/prepare\.sh"\]$' "${plan}" && grep -q '/os-patch-scripts/upgrade\.sh"\]$' "${plan}" ||
         die "the example Plan should run prepare.sh and upgrade.sh"
     grep -qx '      ignoreUpdates: true' "${plan}" || die "the example Plan should mount the scripts with ignoreUpdates: a chart upgrade must not start a round"
-    grep -qF '{name: PATCH_MODE, value: "full"}' "${plan}" || die "the example Plan should set PATCH_MODE to full"
     cap=$(sed -n 's/^      - {name: DRAIN_CAP_HOURS, value: "\([0-9][0-9]*\)"}$/\1/p' "${plan}")
-    last=$(sed -n 's/^      - {name: DRAIN_LAST_CALL, value: "\([0-9][0-9]*\)m"}$/\1/p' "${plan}")
-    budget=$(sed -n 's/^      - {name: DISRUPTION_BUDGET_MINUTES, value: "\([0-9][0-9]*\)"}$/\1/p' "${plan}")
     deadline=$(sed -n 's/^  jobActiveDeadlineSecs: \([0-9][0-9]*\) *\(#.*\)\{0,1\}$/\1/p' "${plan}")
-    [ -n "${cap}" ] && [ -n "${last}" ] && [ -n "${budget}" ] && [ -n "${deadline}" ] ||
-        die "could not read the example Plan's DRAIN_CAP_HOURS, DRAIN_LAST_CALL (minutes), DISRUPTION_BUDGET_MINUTES or jobActiveDeadlineSecs"
-    grep -qx '    timeout: 10m' "${plan}" || die "the example Plan's drain.timeout should be 10m: DISRUPTION_BUDGET_MINUTES counts on it"
-    [ "${budget}" = "$((cap * 60 + last + 10 + 120))" ] || die "the example Plan's DISRUPTION_BUDGET_MINUTES should be DRAIN_CAP_HOURS + DRAIN_LAST_CALL + drain.timeout + 2h"
+    [ -n "${cap}" ] && [ -n "${deadline}" ] || die "could not read the example Plan's DRAIN_CAP_HOURS or jobActiveDeadlineSecs"
+    grep -qx '    timeout: 10m' "${plan}" || die "the example Plan's drain.timeout should be 10m: prepare.sh counts on it for the time a node needs"
     [ "${deadline}" -ge "$((7 * 86400 + cap * 3600 + 9 * 3600))" ] || die "jobActiveDeadlineSecs ${deadline} is below 7d + DRAIN_CAP_HOURS + 9h"
     grep -qx '    disableEviction: true' "${plan}" && grep -qx '    gracePeriod: 0' "${plan}" && grep -qx '    skipWaitForDeleteTimeout: 60' "${plan}" ||
         die "the example Plan's drain step should wait for nothing: disableEviction, gracePeriod 0 and skipWaitForDeleteTimeout 60"
     [ "$(sed -n 's/^    cordonedFor: \([0-9]*\)d$/\1/p' "${CHART}/values.yaml")" -ge "$(((cap + 3 + 23) / 24))" ] || die "osPatch.prometheusRule.cordonedFor in values.yaml is below the example Plan's DRAIN_CAP_HOURS + 3h"
-    echo "ok: the example Plan's scripts exist, and its cap, last call, budget and deadline agree"
+    echo "ok: the example Plan's scripts exist, and its cap and deadline agree"
     expect "the cordoned alert's time is a value" "for: 3d" "${values[@]}" --set osPatch.prometheusRule.cordonedFor=3d
     grep -qF "for more than 3d" "${OUT}/check/case.yaml" || die "the cordoned alert's summary should name osPatch.prometheusRule.cordonedFor"
     expect-failure "a cordonedFor that is not a duration" "osPatch.prometheusRule.cordonedFor must be" "${values[@]}" --set osPatch.prometheusRule.cordonedFor=soon

@@ -1,5 +1,5 @@
 #!/bin/sh
-# prepare.sh and check-etcd.sh with kubectl and the clock replaced by stubs. Runs in the Plan's
+# prepare.sh with kubectl and the clock replaced by stubs. Runs in the Plan's
 # prepare image (busybox sh, real jq).
 . /repo/test/os-patch/lib.sh
 DIR=/repo/charts/glueops-system-upgrade-controller/files/os-patch
@@ -23,7 +23,6 @@ case "$*" in
   *"get pods -l component=etcd"*) echo pod/etcd-a ;;
   *"endpoint health"*) [ ! -e /t/fx/etcd-unhealthy ] ;;
   *"member list"*) cat /t/fx/members ;;
-  *"get plan"*) echo "{\"spec\":{}}" ;;
   *"get pod "*) printf apply-job ;;
   *"get job "*) printf "{\"spec\":{\"activeDeadlineSeconds\":%s},\"status\":{\"startTime\":\"%s\"}}" "$(cat /t/fx/deadline)" "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" ;;
   drain*)
@@ -38,66 +37,80 @@ esac'
 }
 
 run() {
-  script=$1; shift
   env PATH="$T/bin:$PATH" SYSTEM_UPGRADE_NODE_NAME=node-a SYSTEM_UPGRADE_POD_NAME=pod-a \
     SYSTEM_UPGRADE_PLAN_NAME=os-patch SYSTEM_UPGRADE_PLAN_LATEST_HASH=hash1 ETCD_WAIT_MINUTES=2 "$@" \
-    sh "$DIR/$script" > "$T/out" 2>&1
+    sh "$DIR/prepare.sh" > "$T/out" 2>&1
 }
 drains() { grep -c '^kubectl drain' "$T/calls"; }
+health_checks() { grep -c 'endpoint health' "$T/calls"; }
 
-echo "the gate passes on a healthy cluster"
-setup; run check-etcd.sh; expect_rc $? 0 "exits 0"
-
-echo "the gate fails closed when the nodes cannot be listed"
-setup; touch "$T/fx/nodes-error"; run check-etcd.sh; expect_fail $? "fails"
-
-echo "a control-plane node that is not Ready stops it"
-setup; printf 'cp-a=True\ncp-b=False\ncp-c=True\n' > "$T/fx/nodes"; run check-etcd.sh; expect_fail $? "fails"
-
-echo "two etcd members for three control-plane nodes stop it"
-setup; echo '{"members":[{"ID":1},{"ID":2}]}' > "$T/fx/members"; run check-etcd.sh; expect_fail $? "fails"
-
-echo "a learner is not counted as a voting member"
-setup; echo '{"members":[{"ID":1},{"ID":2},{"ID":3},{"ID":4,"isLearner":true}]}' > "$T/fx/members"; run check-etcd.sh; expect_rc $? 0 "exits 0"
-setup; echo '{"members":[{"ID":1},{"ID":2},{"ID":3,"isLearner":true}]}' > "$T/fx/members"; run check-etcd.sh; expect_fail $? "a learner in place of a member fails"
-
-echo "unhealthy etcd stops it"
-setup; touch "$T/fx/etcd-unhealthy"; run check-etcd.sh; expect_fail $? "fails"
-
-echo "too little time left before the Job deadline stops it"
-setup; echo 3600 > "$T/fx/deadline"; run check-etcd.sh DISRUPTION_BUDGET_MINUTES=1580; expect_fail $? "fails"
-
-echo "the run after the reboot waits for nothing"
-setup; echo boot-0 > "$MARK"; touch "$T/fx/etcd-unhealthy"; run prepare.sh; expect_rc $? 0 "exits 0"
-expect_not_called '^kubectl drain' "no drain"
-expect_not_called 'endpoint health' "no etcd check"
-
-echo "a failed gate means no drain"
-setup; touch "$T/fx/etcd-unhealthy"; run prepare.sh; expect_fail $? "fails"
-expect_not_called '^kubectl drain' "no drain"
-
-echo "a cap that is not a number is refused before anything else"
-setup; run prepare.sh DRAIN_CAP_HOURS=2d; expect_fail $? "fails"
-expect_not_called '^kubectl' "nothing was asked of the cluster"
-
-echo "a clean drain is one drain, with budgets, for the whole cap"
-setup; run prepare.sh DRAIN_CAP_HOURS=24; expect_rc $? 0 "exits 0"
+echo "a healthy cluster: one drain, with budgets, for the whole cap, and etcd checked before and after"
+setup; run DRAIN_CAP_HOURS=24; expect_rc $? 0 "exits 0"
 [ "$(drains)" = 1 ] && ok "one drain" || bad "one drain (got $(drains))"
 expect_called '^kubectl drain node-a --pod-selector=!upgrade.cattle.io/controller --ignore-daemonsets --delete-emptydir-data --force --timeout=86400s$' "the right flags, the controller's own pods left alone"
 expect_not_called 'disable-eviction' "budgets were never bypassed"
+[ "$(health_checks)" = 2 ] && ok "etcd checked before and after the drain" || bad "etcd checked before and after the drain (got $(health_checks))"
+
+echo "the gate fails closed when the nodes cannot be listed"
+setup; touch "$T/fx/nodes-error"; run; expect_fail $? "fails"
+expect_not_called '^kubectl drain' "no drain"
+
+echo "a control-plane node that is not Ready stops it"
+setup; printf 'cp-a=True\ncp-b=False\ncp-c=True\n' > "$T/fx/nodes"; run; expect_fail $? "fails"
+expect_not_called '^kubectl drain' "no drain"
+
+echo "two etcd members for three control-plane nodes stop it"
+setup; echo '{"members":[{"ID":1},{"ID":2}]}' > "$T/fx/members"; run; expect_fail $? "fails"
+expect_not_called '^kubectl drain' "no drain"
+
+echo "an empty answer from etcd stops it"
+setup; : > "$T/fx/members"; run; expect_fail $? "fails"
+expect_not_called '^kubectl drain' "no drain"
+
+echo "a learner is not counted as a voting member"
+setup; echo '{"members":[{"ID":1},{"ID":2},{"ID":3},{"ID":4,"isLearner":true}]}' > "$T/fx/members"; run; expect_rc $? 0 "exits 0"
+setup; echo '{"members":[{"ID":1},{"ID":2},{"ID":3,"isLearner":true}]}' > "$T/fx/members"; run; expect_fail $? "a learner in place of a member fails"
+
+echo "unhealthy etcd stops it"
+setup; touch "$T/fx/etcd-unhealthy"; run; expect_fail $? "fails"
+expect_not_called '^kubectl drain' "no drain"
+
+echo "no etcd pods to ask stops it"
+setup; sed -i 's|echo pod/etcd-a|true|' "$T/bin/kubectl"; run; expect_fail $? "fails"
+
+echo "etcd going bad during the drain stops the node before it is patched"
+setup; sed -i 's|^      ok) exit 0 ;;|      ok) touch /t/fx/etcd-unhealthy; exit 0 ;;|' "$T/bin/kubectl"; run; rc=$?
+expect_fail "$rc" "fails after the drain"
+[ "$(drains)" = 1 ] && ok "the drain had run" || bad "the drain had run (got $(drains))"
+
+echo "too little time left before the Job deadline stops it, for the cap it was given"
+setup; echo 90000 > "$T/fx/deadline"; run DRAIN_CAP_HOURS=24; expect_fail $? "25h left is not enough for a 24h cap"
+expect_not_called '^kubectl drain' "no drain"
+setup; echo 90000 > "$T/fx/deadline"; run DRAIN_CAP_HOURS=1; expect_rc $? 0 "25h left is enough for a 1h cap"
+
+echo "the run after the reboot does nothing"
+setup; echo boot-0 > "$MARK"; touch "$T/fx/etcd-unhealthy"; run; expect_rc $? 0 "exits 0"
+expect_not_called '^kubectl' "nothing was asked of the cluster"
+
+echo "settings that are not whole numbers are refused before anything else"
+for bad_value in "DRAIN_CAP_HOURS=2d" "DRAIN_CAP_HOURS=08" "DRAIN_CAP_HOURS=1.5" "DRAIN_LAST_CALL_MINUTES=10m" "DRAIN_LAST_CALL_MINUTES=0"; do
+  setup; run "$bad_value"; expect_fail $? "refuses $bad_value"
+  expect_not_called '^kubectl' "nothing was asked of the cluster"
+done
 
 echo "an API error before the cap does not end the first stage"
-setup; echo error-once > "$T/fx/drain"; run prepare.sh DRAIN_CAP_HOURS=24; expect_rc $? 0 "exits 0"
+setup; echo error-once > "$T/fx/drain"; run DRAIN_CAP_HOURS=24; expect_rc $? 0 "exits 0"
 [ "$(drains)" = 2 ] && ok "the drain was started again" || bad "the drain was started again (got $(drains))"
 expect_not_called 'disable-eviction' "budgets were never bypassed"
 
 echo "at the cap, a last call without budgets"
-setup; echo held > "$T/fx/drain"; run prepare.sh DRAIN_CAP_HOURS=24 DRAIN_LAST_CALL=10m; expect_rc $? 0 "exits 0"
+setup; echo held > "$T/fx/drain"; run DRAIN_CAP_HOURS=24 DRAIN_LAST_CALL_MINUTES=10; expect_rc $? 0 "exits 0"
 expect_called '^kubectl drain .* --disable-eviction --timeout=10m$' "the last call ignores budgets"
 [ "$(( $(cat "$T/clock") - 1000000 ))" -ge 86400 ] && ok "not before the cap" || bad "not before the cap"
 
-echo "a node that never empties still lets the patch go ahead"
-setup; echo stuck > "$T/fx/drain"; run prepare.sh DRAIN_CAP_HOURS=1; expect_rc $? 0 "exits 0"
+echo "a node that never empties still lets the patch go ahead, after etcd is checked again"
+setup; echo stuck > "$T/fx/drain"; run DRAIN_CAP_HOURS=1; expect_rc $? 0 "exits 0"
 expect_called 'disable-eviction' "the last call ran"
+[ "$(health_checks)" = 2 ] && ok "etcd checked again" || bad "etcd checked again (got $(health_checks))"
 
 finish

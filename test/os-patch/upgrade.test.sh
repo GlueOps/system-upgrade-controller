@@ -7,13 +7,13 @@ MARK=/var/lib/system-upgrade/done-os-patch-hash1
 setup() {
   reset
   echo boot-1 > "$T/boot_id"
-  printf 'kubelet:amd64 1.35.5 installed\nlibssl3:amd64 3.0 installed\n' > "$T/pkgs"
   printf 'kubelet\ncontainerd.io\nlibssl3\n' > "$T/installed"
-  stub apt-get 'case "$*" in *dist-upgrade*) echo "libssl3:amd64 3.1 installed" >> /t/pkgs ;; esac'
+  # /t/fail/apt-get-<word> fails only the calls that contain that word
+  stub apt-get 'for w in update dist-upgrade autoremove; do case "$*" in *" $w"*) [ -e "/t/fail/apt-get-$w" ] && exit 100 ;; esac; done; exit 0'
   stub apt-mark
   stub dpkg
-  stub dpkg-query 'case "$*" in *db:Status-Status}\ *) for p; do :; done; grep -qx "$p" /t/installed && printf installed ;; *) cat /t/pkgs ;; esac'
-  stub unattended-upgrade 'echo "APT_CONFIG=${APT_CONFIG:-unset}" >> /t/calls'
+  # one "installed" line per architecture the package is installed for
+  stub dpkg-query 'for p; do :; done; n=$(grep -cx "$p" /t/installed); while [ "$n" -gt 0 ]; do echo installed; n=$((n - 1)); done'
   stub reboot
   stub sleep
   stub sync
@@ -24,15 +24,16 @@ run() {
     SYSTEM_UPGRADE_PLAN_NAME=os-patch SYSTEM_UPGRADE_PLAN_LATEST_HASH=hash1 "$@" sh "$SCRIPT" > "$T/out" 2>&1
 }
 
-echo "a first run patches, marks and reboots"
+echo "a first run holds, patches, marks and reboots"
 setup; run; rc=$?
 expect_rc "$rc" 0 "exits 0 after the stubbed reboot"
 expect_called '^dpkg --force-confold --force-confdef --configure -a$' "finishes half-configured packages without prompts"
 expect_called '^apt-mark hold kubelet$' "holds an installed Kubernetes package"
 expect_called '^apt-mark hold containerd.io$' "holds the container runtime"
 expect_not_called '^apt-mark hold docker-ce$' "does not try to hold a package that is not installed"
+expect_called '^apt-get .*APT::Update::Error-Mode=any update$' "the update refuses stale package lists"
 expect_called 'dist-upgrade' "runs the dist-upgrade"
-expect_called '^reboot' "reboots"
+expect_called '^reboot' "reboots, although no package changed"
 [ "$(cat "$MARK" 2>/dev/null)" = boot-1 ] && ok "the marker holds the boot it was written in" || bad "the marker holds the boot it was written in"
 
 echo "a hold that cannot be set stops the run before apt upgrades anything"
@@ -46,6 +47,14 @@ echo "a lock held for a while is waited for"
 setup; echo 2 > "$T/fail/apt-mark"; echo 1 > "$T/fail/dpkg"; run; rc=$?
 expect_rc "$rc" 0 "succeeds after retries"
 expect_called 'dist-upgrade' "goes on to the dist-upgrade"
+
+for step in update dist-upgrade autoremove; do
+  echo "apt-get $step failing means no marker and no reboot"
+  setup; touch "$T/fail/apt-get-$step"; run RETRIES=2; rc=$?
+  expect_fail "$rc" "the run fails"
+  expect_not_called '^reboot' "no reboot"
+  [ ! -e "$MARK" ] && ok "no marker" || bad "no marker"
+done
 
 echo "the run after the reboot reports success and touches nothing"
 setup; echo boot-0 > "$MARK"; run; rc=$?
@@ -70,20 +79,13 @@ setup; echo boot-0 > /var/lib/system-upgrade/done-os-patch-oldhash; run
 [ ! -e /var/lib/system-upgrade/done-os-patch-oldhash ] && ok "old marker gone" || bad "old marker gone"
 
 echo "extra holds from the Plan, and dropped ones released"
-setup; echo "libssl3 curl" > /var/lib/system-upgrade/client-holds; run HOLD_PACKAGES=libssl3
+setup; echo "libssl3 curl kubelet" > /var/lib/system-upgrade/client-holds; run HOLD_PACKAGES=libssl3
 expect_called '^apt-mark hold libssl3$' "holds the extra package"
 expect_called '^apt-mark unhold curl$' "releases a package dropped from the list"
-expect_not_called '^apt-mark unhold kubelet$' "never releases a Kubernetes package"
+expect_not_called '^apt-mark unhold kubelet$' "never releases a Kubernetes package, even if it was listed once"
 
-echo "security mode uses unattended-upgrade with its private apt config"
-setup; run PATCH_MODE=security; rc=$?
-expect_rc "$rc" 0 "exits 0"
-expect_called '^APT_CONFIG=/var/lib/system-upgrade/apt-security/apt.conf$' "unattended-upgrade sees the private config"
-expect_not_called 'dist-upgrade' "no dist-upgrade"
-
-echo "an unknown mode fails before the reboot"
-setup; run PATCH_MODE=everything; rc=$?
-expect_fail "$rc" "fails"
-expect_not_called '^reboot' "no reboot"
+echo "a package installed for two architectures is still held"
+setup; printf 'libc6\nlibc6\n' >> "$T/installed"; run HOLD_PACKAGES=libc6
+expect_called '^apt-mark hold libc6$' "holds it"
 
 finish

@@ -27,7 +27,7 @@ spec:
   concurrency: 1
   exclusive: true                # no other Plan's Job on a node while this one patches it
   # 9d: up to 7d for the next window (one day a week) + up to 2h etcd wait + the drain
-  # (DRAIN_CAP_HOURS, DRAIN_LAST_CALL and drain.timeout) + apt and reboot (2h).
+  # (DRAIN_CAP_HOURS, its last call and drain.timeout) + etcd again + apt and reboot (2h).
   # cluster: with another cap, keep above (max gap between windows) + DRAIN_CAP_HOURS + 9h.
   jobActiveDeadlineSecs: 777600
   postCompleteDelay: "3m"        # let a rebooted node settle before the next one starts
@@ -38,8 +38,7 @@ spec:
     - operator: Exists
   serviceAccountName: glueops-core-system-upgrade-controller
   # cluster: days are OR (any listed day, startTime-endTime each). No node starts outside the
-  # window, and the prepare script checks it again right before the drain; a node that is already
-  # draining or patching when it closes carries on.
+  # window; one that has started carries on when it closes.
   window:
     days: ["monday", "wednesday", "friday"]
     startTime: "09:00"
@@ -69,25 +68,16 @@ spec:
     args: ["/host/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts/prepare.sh"]
     envs:
       # cluster: the hard cap. For this long the drain honours PodDisruptionBudgets and gives each
-      # pod its own terminationGracePeriodSeconds. Three settings follow it:
-      # DISRUPTION_BUDGET_MINUTES, jobActiveDeadlineSecs, and the chart value
-      # osPatch.prometheusRule.cordonedFor.
+      # pod its own terminationGracePeriodSeconds. Then budgets no longer count, what is left gets
+      # 10 more minutes, and the drain step above removes the rest. Two settings follow the cap:
+      # jobActiveDeadlineSecs, and the chart value osPatch.prometheusRule.cordonedFor.
       - {name: DRAIN_CAP_HOURS, value: "24"}
-      # After the cap budgets no longer count, and what is left gets SIGTERM, if it had none yet,
-      # and this much longer.
-      - {name: DRAIN_LAST_CALL, value: "10m"}
-      # cluster: DRAIN_CAP_HOURS + DRAIN_LAST_CALL + drain.timeout + 2h, in minutes. What the drain,
-      # apt and the reboot must have left of jobActiveDeadlineSecs before the node is touched.
-      - {name: DISRUPTION_BUDGET_MINUTES, value: "1580"}
   upgrade:
     # only used to chroot into the host
     image: ubuntu:24.04@sha256:261d8cb462e9e7dba34577fd5e443220b1d9cc650157958bbab4523a5c5124e2
     command: ["chroot", "/host"]
     args: ["sh", "/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts/upgrade.sh"]
     envs:
-      # full: apt-get dist-upgrade, every pending update from every repository on the node.
-      # security: unattended-upgrade, Ubuntu's security pockets only.
-      - {name: PATCH_MODE, value: "full"}
       # cluster: packages to keep back besides the ones the script always holds (kubeadm, kubelet,
       # kubectl, containerd.io and the Docker packages), space-separated.
       - {name: HOLD_PACKAGES, value: ""}

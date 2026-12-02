@@ -5,13 +5,13 @@ cluster by the [GlueOps fork](../../README.md#glueops-fork) of system-upgrade-co
 
 One Plan, `os-patch`, takes every node in turn, control-plane nodes and workers alike:
 
-1. **Gate.** The window is open, etcd and every control plane are healthy, and the Job has enough
-   time left.
+1. **Gate.** etcd and every control plane are healthy, and the Job has enough time left. The
+   controller has already kept the node from starting outside the Plan's window.
 2. **Drain**, with a hard cap (24h in the example): until the cap, PodDisruptionBudgets and each
    pod's own grace period are honoured; after it the node is emptied regardless (see
    [Long-running workloads](#long-running-workloads)).
-3. **Patch.** A full `apt-get dist-upgrade` on the host. Kubernetes and the container runtime are
-   held back.
+3. **Gate again**, since a long drain makes the first check old. Then **patch**: a full
+   `apt-get dist-upgrade` on the host, with Kubernetes and the container runtime held back.
 4. **Reboot**, always. When the node is back it is uncordoned, and the next node starts.
 
 - No node starts outside the Plan's `window` (see [The window](#the-window)).
@@ -34,9 +34,12 @@ The scripts, in the order a node runs them:
 
 | Script | Step | What it does |
 |---|---|---|
-| `prepare.sh` | `prepare` | Runs the gate, then the capped drain. |
-| `check-etcd.sh` | `prepare` | The gate: window (`window.sh`), control-plane nodes Ready, every etcd member healthy and as many voting members as control-plane nodes, time left before the Job's deadline. |
-| `upgrade.sh` | `upgrade` | Holds, apt, the marker file, the reboot. |
+| `prepare.sh` | `prepare` | The gate (control-plane nodes Ready, every etcd member healthy and as many voting members as control-plane nodes, time left before the Job's deadline), the capped drain, then the etcd and control-plane check once more. |
+| `upgrade.sh` | `upgrade` | Holds, `apt-get dist-upgrade`, the marker file, the reboot. |
+
+**Whoever can change the `os-patch-scripts` Secret runs code as root on every node at the next
+round**, and nothing announces the change: keep write access to the release's namespace as tight as
+access to the nodes.
 
 **Whoever can publish a release in the channel repository can make every cluster that follows it
 drain and reboot its nodes.** Keep write access to it to the few people who start rounds, and give no
@@ -89,21 +92,21 @@ round seems late.
    kubectl -n $NS logs job/<job> --all-containers --prefix
    ```
    Usual causes, by step:
-   - `prepare`, at the gate: etcd or a control plane unhealthy for 2 hours; "etcd has N voting
-     members for M control-plane nodes" (a member was removed and not re-joined, a stale member is
-     left from a replaced node, or a control-plane node is being replaced right now); a window
-     `window.sh` can't read, such as a 12h time or an unknown time zone; too little time left
+   - `prepare`, at the gate or after the drain: etcd or a control plane unhealthy (each attempt
+     waits 2 hours, so about 8 hours pass before the Job fails); "etcd has N voting members for M
+     control-plane nodes" (a member was removed and not re-joined, a stale member is left from a
+     replaced node, or a control-plane node is being replaced right now); too little time left
      before the Job deadline (raise `jobActiveDeadlineSecs`).
    - `drain`: a pod that cannot be removed at all, for example one with a finalizer nothing
      clears.
    - `upgrade`: a package hold that could not be set, apt or the network failing, a repository
      that cannot be reached, a package that does not configure. On the node: `/var/log/apt/` and
-     `/var/log/dpkg.log` (and `/var/log/unattended-upgrades/` with `PATCH_MODE=security`).
+     `/var/log/dpkg.log`.
 2. **Fix the cause**, then choose one:
    - **Retry the node:** `kubectl -n $NS delete job <job>`, then
      `kubectl -n $NS rollout restart deploy/system-upgrade-controller`. The Job is recreated within
-     seconds, even outside the window, and then waits in `prepare` for the window. (On a Plan that
-     was paused or abandoned since the failure, it is recreated at the next window instead.)
+     seconds and carries on, even outside the window. (On a Plan that was paused or abandoned since
+     the failure, it is recreated at the next window instead.)
    - **Skip this node for now:** `kubectl label node <node> gluekube.io/os-patch=disabled`,
      `kubectl uncordon <node>`, and `kubectl -n $NS delete job <job>`. The Plan moves on to its next
      node, and deleting the Job stops the alert and lets the node be patched once the label is
@@ -121,8 +124,7 @@ fails, the Plan stops, and the first alert is `OSPatchNodeCordonedTooLong` after
 the Job.
 
 **A Job whose pod is lost during the drain** (evicted, or its node goes away) starts again from the
-gate, which waits for the window: until then the node stays cordoned and the Plan is stopped, with
-the Job still active. The same alert is the first signal.
+gate, and its drain cap starts again with it.
 
 ## Day to day
 
@@ -142,22 +144,22 @@ the Job still active. The same alert is the first signal.
   `serviceAccountName` does start one.
 - **Change the window:** just edit it. It does not touch a running Job, and a node that is already
   waiting picks it up.
-- **Change another Plan setting** (the drain cap, `PATCH_MODE`, `HOLD_PACKAGES`, ...): it applies to
+- **Change another Plan setting** (the drain cap, `HOLD_PACKAGES`, ...): it applies to
   nodes patched from then on; nodes already done keep what they got. Editing these fields, or
   deleting the Plan, while its Job runs makes the controller delete and recreate the Job, killing
-  its pod. That is harmless while the pod is still waiting at the gate, restarts the cap for a node
-  that is draining, and is dangerous in the middle of apt. So either check what the Job is doing
+  its pod. That is harmless while the pod is still at the gate, restarts the cap for a node that is
+  draining, and is dangerous in the middle of apt. So either check what the Job is doing
   first (`kubectl -n $NS logs job/<job> --all-containers --prefix --tail=20`), or pause the Plan,
-  wait until `APPLYING` is empty, edit, and take the pause off. A node that is draining, or waiting
-  at the gate for the next window, counts as in progress, so that can take days:
+  wait until `APPLYING` is empty, edit, and take the pause off. A node that is draining counts as
+  in progress, so that can take as long as the cap:
   ```sh
   kubectl -n $NS get plans -o custom-columns=NAME:.metadata.name,APPLYING:.status.applying
   ```
 - **Skip a node:** `kubectl label node <node> gluekube.io/os-patch=disabled`. Remove the label to
-  include it again: it is then patched at the Plan's next window. If the node is in `APPLYING`, the
-  label does not stop its Job, which would carry on and drain the node later. While the Job is still
-  waiting at the gate, delete it (`kubectl -n $NS delete job <job>`). Once it is draining or
-  patching, let it finish.
+  include it again: it is then patched at the Plan's next window. **Never label a node that is in
+  `APPLYING`**, unless its Job has failed: the Plan would let go of it and start the next node
+  while this one is still being patched, and its Job would be deleted part-way. Pause the Plan and
+  wait for the node to finish first.
 - **See where the Plan is:**
   ```sh
   kubectl -n $NS get plan os-patch -o jsonpath='{.status.latestVersion}{"\n"}{.status.applying}{"\n"}{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
@@ -195,50 +197,45 @@ window:
   timeZone: "UTC"                           # an IANA name, e.g. Europe/Paris
 ```
 
-The controller starts no node outside the window. A node can then wait up to 2 hours for etcd, so
-the gate (`check-etcd.sh`, with `window.sh`) checks the window again right before the drain: if the
-wait outlasted the window, the node waits for the next one and checks etcd again.
+The controller starts no node outside the window, and that is the only place the window is
+checked.
 
-- The window decides when a drain may **start**. A node that has started draining or patching
-  carries on when the window closes, so a drain that waits hours for a pod to shut down patches and
-  reboots the node whenever that pod is done, which can be outside the window.
+- The window decides when a node may **start**. A node that has started carries on when the window
+  closes: it can wait up to 2 hours for etcd, and a drain that waits hours for a pod to shut down
+  patches and reboots the node whenever that pod is done. Both can end outside the window.
 - The run after the reboot waits for nothing (the `done-*` marker): the node is uncordoned at once.
 
 A round can take several windows. Keep `jobActiveDeadlineSecs` above the longest wait (see the
-comments in `examples/os-patch-plans.yaml`). The scripts read the window from the Plan on every
-check, so an edit applies to a node already waiting. The time zone comes from the node's
-`/usr/share/zoneinfo`; an unknown one fails the Job instead of falling back to UTC.
+comments in `examples/os-patch-plans.yaml`).
 
 ## Long-running workloads
 
 Nothing waits for a workload to finish before a node's drain starts. The drain itself is patient,
 up to a hard cap that is set per cluster: `DRAIN_CAP_HOURS` in the Plan's `prepare.envs`, 24 in the
-example. It has three stages; the first two are in `prepare.sh` and the third is the Plan's `drain`.
+example. It has three stages; the first two are in `prepare.sh` and the third is the Plan's `drain`
+step.
 
 1. **For `DRAIN_CAP_HOURS`: a normal drain**, started again if it fails early. PodDisruptionBudgets
    are honoured, so replicas leave as their replacements become ready. Each evicted pod gets
    `SIGTERM` and its own `terminationGracePeriodSeconds`. A node with nothing slow on it is done in
    minutes.
-2. **At the cap: a last call** of `DRAIN_LAST_CALL` (10m). Budgets no longer count. A pod a budget
-   was still protecting gets `SIGTERM` now and its own grace period, at most the last call.
-3. **Then nothing is waited for.** The Plan's `drain` step passes over pods that are already
-   shutting down and removes anything else at once. apt runs, and the reboot ends whatever is still
-   running.
+2. **At the cap: a last call** of 10 minutes. Budgets no longer count. A pod a budget was still
+   protecting gets `SIGTERM` now and its own grace period, at most the last call.
+3. **Then nothing is waited for.** The Plan's `drain` step removes whatever is left, with no grace
+   period. etcd is checked once more, apt runs, and the node reboots.
 
 So a budget, or a long grace period, protects a workload for `DRAIN_CAP_HOURS` and no longer.
 
-- **To change the cap**, change `DRAIN_CAP_HOURS` and the settings that follow it:
-  `DISRUPTION_BUDGET_MINUTES` and `jobActiveDeadlineSecs` (the comments in
-  `examples/os-patch-plans.yaml` give the sums), and the chart value
-  `osPatch.prometheusRule.cordonedFor`, which must stay above the cap + 3h.
+- **To change the cap**, change `DRAIN_CAP_HOURS` and the two settings that follow it:
+  `jobActiveDeadlineSecs` (the comment in `examples/os-patch-plans.yaml` gives the sum), and the
+  chart value `osPatch.prometheusRule.cordonedFor`, which must stay above the cap + 3h.
 - **A Job that should not be restarted elsewhere needs `podReplacementPolicy: Failed`.** Without
   it Kubernetes creates a replacement pod as soon as the old one starts shutting down and counts
   the old one as failed, even when it then finishes cleanly. With it, a pod that exits 0 before the
   cap completes its Job; one cut off at the cap counts as failed.
 - **A pod that exits on `SIGTERM` straight away** is not protected by its grace period.
-- **A pod cut off at the cap is not killed at that moment.** The patch goes ahead under it, and it
-  ends when it finishes, when its own grace period is over, or at the reboot, whichever comes
-  first.
+- **A pod still there after the last call is removed without a grace period.** Do not count on it
+  outliving the cap: at the latest it ends with the reboot, minutes later.
 - **A slow drain holds up the round**, since nodes go one at a time. With short windows and pods
   that take long to shut down, expect about one such node per window.
 - **Control-plane nodes are drained the same way.** The static pods (etcd, the API server) are not
@@ -247,15 +244,14 @@ So a budget, or a long grace period, protects a workload for `DRAIN_CAP_HOURS` a
 
 ## Patching and the reboot
 
-- **`PATCH_MODE=full`** (the example) is `apt-get dist-upgrade`: every pending update from every
-  repository configured on the node. `PATCH_MODE=security` limits a round to Ubuntu's security
-  updates, with `unattended-upgrade`.
+- **`apt-get dist-upgrade`**: every pending update from every repository configured on the node.
 - **Kubernetes and the container runtime are never upgraded by a round.** `upgrade.sh` holds
   kubeadm, kubelet, kubectl, containerd.io and the Docker packages before apt runs, and stops if a
   hold cannot be set. `HOLD_PACKAGES` in the Plan adds your own; a package dropped from it is
   released at the next round.
-- **The host's own apt timers** can hold apt's locks for minutes. The script waits for them, up to
-  10 tries a minute apart per step.
+- **Every apt and dpkg step is tried up to 10 times, a minute apart.** The host's own apt timers
+  can hold apt's locks for minutes, and a mirror can fail once. A step that keeps failing fails the
+  Job with the node cordoned and not rebooted.
 - **Every node is rebooted in every round**, changed or not: it is drained already, and nothing
   else guarantees that no process is left on an old kernel or library.
 - **The marker.** Before the reboot the script writes `/var/lib/system-upgrade/done-os-patch-<hash>`
@@ -274,9 +270,9 @@ it came back from its reboot and `postCompleteDelay` has passed.
   other and can take two nodes down together. `exclusive: true` only keeps two Jobs off the same
   node.
 
-Before the drain, the gate also checks that the Job has at least `DISRUPTION_BUDGET_MINUTES` left
-before its `jobActiveDeadlineSecs`. If not, it fails before touching the node, rather than being
-killed in the middle of apt.
+Before the drain, the gate also checks that the Job has enough time left before its
+`jobActiveDeadlineSecs` for the cap, the last call, apt and the reboot. If not, it fails before
+touching the node, rather than being killed in the middle of apt.
 
 ## Rolling out changes
 
@@ -310,6 +306,26 @@ curl -sI <channel URL> | grep -i '^location'           # what the channel answer
 
 `LatestResolved` carries a message when a version is waiting (`Held` event) or when the channel did
 not answer with a release (`ResolveFailed` event: wrong URL, or a repository without releases).
+
+## The first round on a cluster
+
+Nothing replaces watching one real round. For the first one:
+
+1. Before it: both alerts show under Prometheus' rules; list the PodDisruptionBudgets that allow
+   no disruption and the pods with long grace periods, so a slow drain is no surprise.
+2. Label every node but one worker `gluekube.io/os-patch=disabled`. Take a control-plane node
+   second, then the rest.
+3. In the `prepare` log: the etcd check passes with the real certificates, the member count
+   equals the control-plane nodes, and the drain ends well inside the cap.
+4. In the `upgrade` log: the Kubernetes packages are "set on hold", and the node really reboots.
+   The first pod is lost with the reboot; the Job's next pod says "node is back".
+5. Afterwards: the node is uncordoned and carries `plan.upgrade.cattle.io/os-patch=<hash>`,
+   `kubelet --version` and `containerd --version` are unchanged, and no alert fired.
+6. For a control-plane node also: the API stayed reachable through the others, and the next
+   node's gate waited until etcd was whole again.
+7. Rehearse one failure: delete a Job's pod mid-drain, and retry a failed Job as under
+   [When a Job fails](#when-a-job-fails).
+8. Note the time per node, and what a node that crosses the end of the window does.
 
 ## Not supported
 

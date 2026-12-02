@@ -1,5 +1,5 @@
 {{- /*
-GlueKube OS patching: the scripts that GlueOps' Plans run, and the access those scripts need beyond
+GlueKube OS patching: the scripts that GlueOps' Plan runs, and the access those scripts need beyond
 upstream's roles. GlueOps installs it in namespace glueops-core-system-upgrade-controller; any other
 namespace works (see the chart's README).
 */ -}}
@@ -20,7 +20,7 @@ data:
   {{ base $path }}: {{ $.Files.Get $path | b64enc }}
   {{- end }}
 ---
-# etcdctl runs inside the etcd static pods (check-etcd.sh).
+# etcdctl runs inside the etcd static pods (prepare.sh).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:

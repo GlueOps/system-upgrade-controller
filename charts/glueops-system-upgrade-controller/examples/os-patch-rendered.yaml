@@ -29,10 +29,8 @@ metadata:
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
 type: Opaque
 data:
-  check-etcd.sh: <files/os-patch>
   prepare.sh: <files/os-patch>
   upgrade.sh: <files/os-patch>
-  window.sh: <files/os-patch>
 ---
 # Source: system-upgrade-controller/templates/configmap.yaml
 apiVersion: v1
@@ -202,7 +200,7 @@ subjects:
   namespace: glueops-core-system-upgrade-controller
 ---
 # Source: system-upgrade-controller/templates/os-patch.yaml
-# etcdctl runs inside the etcd static pods (check-etcd.sh).
+# etcdctl runs inside the etcd static pods (prepare.sh).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
