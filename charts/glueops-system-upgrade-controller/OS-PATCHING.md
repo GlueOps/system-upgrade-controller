@@ -108,7 +108,10 @@ round seems late.
    - **Retry the node:** `kubectl -n $NS delete job <job>`, then
      `kubectl -n $NS rollout restart deploy/system-upgrade-controller`. The Job is recreated within
      seconds and the node is patched, even outside the window. (On a Plan that was paused or
-     abandoned since the failure, the Job is recreated at the next window instead.)
+     abandoned since the failure, the Job is recreated at the next window instead.) If the node is
+     still cordoned, its drain cap is counted from when its drain first began: once that is over,
+     what is left on the node gets the 10 minute last call and no more. `kubectl uncordon <node>`
+     before the retry gives it a whole new cap.
    - **Skip this node for now:** `kubectl label node <node> gluekube.io/os-patch=disabled`,
      `kubectl uncordon <node>`, and `kubectl -n $NS delete job <job>`. The Plan moves on to its next
      node, and deleting the Job stops the alert and lets the node be patched once the label is
@@ -149,8 +152,8 @@ gate, with what is left of its drain cap.
 - **Change another Plan setting** (the drain cap, `HOLD_PACKAGES`, ...): it applies to
   nodes patched from then on; nodes already done keep what they got. Editing these fields, or
   deleting the Plan, while its Job runs makes the controller delete and recreate the Job, killing
-  its pod. That is harmless while the pod is still at the gate, restarts the cap for a node that is
-  draining, and is dangerous in the middle of apt. So either check what the Job is doing
+  its pod. That is harmless while the pod is still at the gate or draining (the new pod goes on
+  with the same cap, counted from when the drain began), and dangerous in the middle of apt. So either check what the Job is doing
   first (`kubectl -n $NS logs job/<job> --all-containers --prefix --tail=20`), or pause the Plan,
   wait until `APPLYING` is empty, edit, and take the pause off. A node that is draining counts as
   in progress, so that can take as long as the cap:
@@ -210,8 +213,8 @@ started finishes, whatever the hour:
   Plan, not at the next window (see [When a Job fails](#when-a-job-fails)).
 - The run after the reboot waits for nothing (the `done-*` marker): the node is uncordoned at once.
 
-To keep everything inside a quiet period, make the window shorter than that period by the cap, or
-pause the Plan.
+To keep everything inside a quiet period, make the window shorter than that period by the cap + 5h
+(the etcd waits, the last call, apt and the reboot), or pause the Plan.
 
 ## Long-running workloads
 
@@ -276,8 +279,8 @@ it came back from its reboot and `postCompleteDelay` has passed.
   node.
 
 Before the drain, the gate also checks that the Job has enough time left before its
-`jobActiveDeadlineSecs` for the cap, the last call, apt and the reboot. If not, it fails before
-touching the node, rather than being killed in the middle of apt.
+`jobActiveDeadlineSecs` for what is left of the cap, the last call, apt and the reboot. If not, it
+stops there, rather than being killed in the middle of apt.
 
 ## Rolling out changes
 
@@ -287,8 +290,8 @@ touching the node, rather than being killed in the middle of apt.
   next with the new.
 - **Controller settings** (`config` in the values): the chart restarts the controller when they
   change. Do it between Jobs.
-- **Keep `SYSTEM_UPGRADE_JOB_ACTIVE_DEADLINE_SECONDS_MAX` at `0`:** the Plan needs days (9d in the
-  example), see [The window](#the-window).
+- **Keep `SYSTEM_UPGRADE_JOB_ACTIVE_DEADLINE_SECONDS_MAX` at `0`:** the Plan's own
+  `jobActiveDeadlineSecs` (9d in the example) must be allowed to apply.
 - **Uninstall:** see the [chart README](README.md#gluekube-os-patching).
 
 ## Why is nothing happening?

@@ -28,7 +28,8 @@ spec:
   exclusive: true                # no other Plan's Job on a node while this one patches it
   # The last resort for a Job that hangs. A node needs at most: the etcd wait (2h in each of up
   # to 4 attempts) + DRAIN_CAP_HOURS + its last call and drain.timeout (20m) + etcd again (2h) +
-  # apt and the reboot (2h). cluster: with another cap, keep above DRAIN_CAP_HOURS + 1d.
+  # apt and the reboot (2h): about a day and a half here. 9d leaves room for a person to notice a
+  # hanging node first. cluster: with another cap, keep above DRAIN_CAP_HOURS + 1d.
   jobActiveDeadlineSecs: 777600
   postCompleteDelay: "3m"        # let a rebooted node settle before the next one starts
   # cluster: the release channel, https://github.com/<org>/<repository>/releases/latest. Publishing a

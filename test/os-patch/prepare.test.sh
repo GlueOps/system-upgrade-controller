@@ -149,6 +149,19 @@ setup; echo true > "$T/fx/unschedulable"
 echo $(( 1000000 - 80000 )) > /var/lib/system-upgrade/draining-since-os-patch-hash1; run DRAIN_CAP_HOURS=24; expect_rc $? 0 "exits 0"
 expect_called '^kubectl drain .* --timeout=6400s$' "the drain has what was left of the cap"
 
+echo "a later attempt needs time for what is left of the cap only"
+# 6400s of cap left + last call 10m + drain step 10m + etcd 2m + 2h: about 249m
+setup; echo true > "$T/fx/unschedulable"; echo $(( 1000000 - 80000 )) > /var/lib/system-upgrade/draining-since-os-patch-hash1
+echo $((260 * 60)) > "$T/fx/deadline"; run DRAIN_CAP_HOURS=24; expect_rc $? 0 "260m is enough, although a whole cap would not fit"
+setup; echo true > "$T/fx/unschedulable"; echo $(( 1000000 - 80000 )) > /var/lib/system-upgrade/draining-since-os-patch-hash1
+echo $((240 * 60)) > "$T/fx/deadline"; run DRAIN_CAP_HOURS=24; expect_fail $? "240m is not"
+
+echo "a cap that is already over goes straight to the last call"
+setup; echo true > "$T/fx/unschedulable"; echo held > "$T/fx/drain"; echo $(( 1000000 - 90000 )) > /var/lib/system-upgrade/draining-since-os-patch-hash1
+run DRAIN_CAP_HOURS=24; expect_rc $? 0 "exits 0"
+[ "$(drains)" = 1 ] && ok "one drain" || bad "one drain (got $(drains))"
+expect_called '^kubectl drain .* --disable-eviction --timeout=10m$' "the last call"
+
 echo "but one that was uncordoned since gets a new cap"
 setup; echo $(( 1000000 - 80000 )) > /var/lib/system-upgrade/draining-since-os-patch-hash1; run DRAIN_CAP_HOURS=24; expect_rc $? 0 "exits 0"
 expect_called '^kubectl drain .* --timeout=86400s$' "a whole cap"
