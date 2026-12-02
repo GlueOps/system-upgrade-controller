@@ -14,20 +14,33 @@ ETCDCTL="etcdctl --command-timeout=30s --dial-timeout=10s \
   --cert=/etc/kubernetes/pki/etcd/server.crt \
   --key=/etc/kubernetes/pki/etcd/server.key"
 DRAIN_CAP_HOURS="${DRAIN_CAP_HOURS:-24}"
-DRAIN_LAST_CALL_MINUTES="${DRAIN_LAST_CALL_MINUTES:-10}"
+LAST_CALL_MINUTES=10
 ETCD_WAIT_MINUTES="${ETCD_WAIT_MINUTES:-120}"   # measured in time: with a member down one check can take minutes
+NODE_READY_MINUTES="${NODE_READY_MINUTES:-10}"
 whole_number() {
   case "$2" in
     ''|*[!0-9]*|0[0-9]*) echo "$1 must be a whole number without leading zeros, got '$2'"; exit 1 ;;
   esac
 }
 whole_number DRAIN_CAP_HOURS "$DRAIN_CAP_HOURS"
-whole_number DRAIN_LAST_CALL_MINUTES "$DRAIN_LAST_CALL_MINUTES"
-[ "$DRAIN_LAST_CALL_MINUTES" -gt 0 ] || { echo "DRAIN_LAST_CALL_MINUTES must be at least 1"; exit 1; }
+# 0 would not mean "no cap" but "no patience": budgets would never count
+[ "$DRAIN_CAP_HOURS" -gt 0 ] || { echo "DRAIN_CAP_HOURS must be at least 1"; exit 1; }
 STATE=/host/var/lib/system-upgrade
-# upgrade.sh writes this before it reboots the node: this pod is the run after the reboot.
+# upgrade.sh writes this before it reboots the node: this pod is the run after the reboot. It can
+# run on a node that is not Ready (it uses the host's network and tolerates everything), and its
+# success uncordons the node and starts the next one. So it only succeeds on a node that is Ready:
+# a patch that breaks nodes stops at the first one.
 if [ -f "$STATE/done-${SYSTEM_UPGRADE_PLAN_NAME}-${SYSTEM_UPGRADE_PLAN_LATEST_HASH}" ]; then
-  echo "already patched for this plan hash: nothing to do"
+  echo "already patched for this plan hash: waiting for the node to be Ready"
+  ready_deadline=$(( $(date +%s) + NODE_READY_MINUTES * 60 ))
+  until [ "$(kubectl get node "$SYSTEM_UPGRADE_NODE_NAME" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]; do
+    if [ "$(date +%s)" -ge "$ready_deadline" ]; then
+      echo "the node is not Ready ${NODE_READY_MINUTES}m after its reboot: stopping the round here"
+      exit 1
+    fi
+    sleep 15
+  done
+  echo "the node is Ready"
   exit 0
 fi
 
@@ -110,8 +123,8 @@ capped_drain() {
     drain --timeout="${left}s" && return 0
     sleep 30
   done
-  echo "cap reached: budgets no longer count, and what is left has ${DRAIN_LAST_CALL_MINUTES}m"
-  drain --disable-eviction --timeout="${DRAIN_LAST_CALL_MINUTES}m" && return 0
+  echo "cap reached: budgets no longer count, and what is left has ${LAST_CALL_MINUTES}m"
+  drain --disable-eviction --timeout="${LAST_CALL_MINUTES}m" && return 0
   echo "still not empty: the drain step removes what is left"
 }
 
@@ -131,7 +144,7 @@ cap_end=$(( began + DRAIN_CAP_HOURS * 3600 ))
 # and 2h for apt and the reboot.
 cap_left=$(( cap_end - $(date +%s) ))
 [ "$cap_left" -gt 0 ] || cap_left=0
-BUDGET_MINUTES=$(( cap_left / 60 + DRAIN_LAST_CALL_MINUTES + 10 + ETCD_WAIT_MINUTES + 120 ))
+BUDGET_MINUTES=$(( cap_left / 60 + LAST_CALL_MINUTES + 10 + ETCD_WAIT_MINUTES + 120 ))
 until left=$(job_seconds_left); do
   echo "could not read this Job's deadline, retrying in 60s"
   sleep 60

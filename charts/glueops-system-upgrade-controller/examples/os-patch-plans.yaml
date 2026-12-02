@@ -72,6 +72,7 @@ spec:
       # pod its own terminationGracePeriodSeconds. Then budgets no longer count, what is left gets
       # 10 more minutes, and the drain step above removes the rest. Two settings follow the cap:
       # jobActiveDeadlineSecs, and the chart value osPatch.prometheusRule.cordonedFor.
+      # Whole hours, at least 1.
       - {name: DRAIN_CAP_HOURS, value: "24"}
   upgrade:
     # only used to chroot into the host

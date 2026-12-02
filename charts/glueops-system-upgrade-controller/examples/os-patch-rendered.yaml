@@ -39,7 +39,7 @@ metadata:
   name: default-controller-env
   namespace: glueops-core-system-upgrade-controller
 data:
-  SYSTEM_UPGRADE_JOB_KUBECTL_IMAGE: "rancher/kubectl:v1.35.6"
+  SYSTEM_UPGRADE_JOB_KUBECTL_IMAGE: "rancher/kubectl:v1.35.6@sha256:4f097593e791b1b5e4a67f74cef838034975384789ac87defa3aff50c1c8061f"
   SYSTEM_UPGRADE_CONTROLLER_DEBUG: "false"
   SYSTEM_UPGRADE_CONTROLLER_LEADER_ELECT: "true"
   SYSTEM_UPGRADE_CONTROLLER_THREADS: "2"
@@ -286,7 +286,7 @@ spec:
     metadata:
       annotations:
         # the controller reads its settings only at start
-        checksum/config: e41ee161fb9149fb6de2b5a28c0e442342ddafc91e4308793632e1e26b1a09b9
+        checksum/config: afcec9cf114ebbaef59a7f82495e0701516ac1d91bb412a714a1ea38cb0fa0f0
       labels:
         app.kubernetes.io/component: controller
         app.kubernetes.io/name: system-upgrade-controller

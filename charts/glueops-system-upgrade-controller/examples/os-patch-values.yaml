@@ -6,6 +6,7 @@ serviceAccount:
 kubectl:
   image:
     tag: v1.35.6           # runs the drain step: keep within one minor version of the cluster
+    digest: sha256:4f097593e791b1b5e4a67f74cef838034975384789ac87defa3aff50c1c8061f   # of that tag
 
 # With no requests the controller is BestEffort: first to be evicted under memory pressure.
 resources:

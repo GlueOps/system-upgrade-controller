@@ -15,6 +15,7 @@ setup() {
   echo 2000000 > "$T/fx/deadline"
   echo ok > "$T/fx/drain"
   : > "$T/fx/unschedulable"
+  printf True > "$T/fx/node-ready"
   : > "$T/fx/sleeps"
   # the script's own clock: `date +%s` and sleep. Every other date call is the real one.
   stub date 'if [ "$*" = "+%s" ]; then cat /t/clock; else exec /bin/date "$@"; fi'
@@ -30,7 +31,8 @@ exit 0'
 case "$*" in
   "get nodes"*) [ -e /t/fx/nodes-error ] && exit 1; cat /t/fx/nodes ;;
   *"get pods -l component=etcd"*) echo pod/etcd-a ;;
-  "get node node-a"*) cat /t/fx/unschedulable ;;
+  "get node node-a"*"unschedulable"*) cat /t/fx/unschedulable ;;
+  "get node node-a"*) cat /t/fx/node-ready ;;
   *"endpoint health"*) [ ! -e /t/fx/etcd-unhealthy ] ;;
   *"member list"*) cat /t/fx/members ;;
   *"get pod "*) printf apply-job ;;
@@ -98,12 +100,20 @@ setup; echo 90000 > "$T/fx/deadline"; run DRAIN_CAP_HOURS=24; expect_fail $? "25
 expect_not_called '^kubectl drain' "no drain"
 setup; echo 90000 > "$T/fx/deadline"; run DRAIN_CAP_HOURS=1; expect_rc $? 0 "25h left is enough for a 1h cap"
 
-echo "the run after the reboot does nothing"
+echo "the run after the reboot succeeds on a Ready node, without draining or asking etcd"
 setup; echo boot-0 > "$MARK"; touch "$T/fx/etcd-unhealthy"; run; expect_rc $? 0 "exits 0"
-expect_not_called '^kubectl' "nothing was asked of the cluster"
+expect_not_called '^kubectl drain' "no drain"
+expect_not_called 'endpoint health' "no etcd check"
+
+echo "a node that comes back but is not Ready stops the round"
+setup; echo boot-0 > "$MARK"; printf False > "$T/fx/node-ready"; run; expect_fail $? "fails"
+waited=$(( $(cat "$T/clock") - 1000000 )); [ "$waited" -ge 600 ] && [ "$waited" -lt 700 ] && ok "after waiting 10 minutes" || bad "after waiting 10 minutes (waited ${waited}s)"
+
+echo "a node that takes a moment to become Ready is waited for"
+setup; echo boot-0 > "$MARK"; printf False > "$T/fx/node-ready"; echo 'printf True > /t/fx/node-ready' > "$T/fx/on-sleep-3"; run; expect_rc $? 0 "exits 0"
 
 echo "settings that are not whole numbers are refused before anything else"
-for bad_value in "DRAIN_CAP_HOURS=2d" "DRAIN_CAP_HOURS=08" "DRAIN_CAP_HOURS=1.5" "DRAIN_LAST_CALL_MINUTES=10m" "DRAIN_LAST_CALL_MINUTES=0"; do
+for bad_value in "DRAIN_CAP_HOURS=2d" "DRAIN_CAP_HOURS=08" "DRAIN_CAP_HOURS=1.5" "DRAIN_CAP_HOURS=0"; do
   setup; run "$bad_value"; expect_fail $? "refuses $bad_value"
   expect_not_called '^kubectl' "nothing was asked of the cluster"
 done
@@ -114,7 +124,7 @@ setup; echo error-once > "$T/fx/drain"; run DRAIN_CAP_HOURS=24; expect_rc $? 0 "
 expect_not_called 'disable-eviction' "budgets were never bypassed"
 
 echo "at the cap, a last call without budgets"
-setup; echo held > "$T/fx/drain"; run DRAIN_CAP_HOURS=24 DRAIN_LAST_CALL_MINUTES=10; expect_rc $? 0 "exits 0"
+setup; echo held > "$T/fx/drain"; run DRAIN_CAP_HOURS=24; expect_rc $? 0 "exits 0"
 expect_called '^kubectl drain .* --disable-eviction --timeout=10m$' "the last call ignores budgets"
 [ "$(( $(cat "$T/clock") - 1000000 ))" -ge 86400 ] && ok "not before the cap" || bad "not before the cap"
 
@@ -136,8 +146,8 @@ expect_not_called '^kubectl drain' "no drain"
 
 echo "the time a node needs counts the last call and the second etcd wait"
 # cap 1h + last call 10m + drain step 10m + etcd 2m + 2h = 202m
-setup; echo $((201 * 60)) > "$T/fx/deadline"; run DRAIN_CAP_HOURS=1 DRAIN_LAST_CALL_MINUTES=10; expect_fail $? "201m is not enough"
-setup; echo $((204 * 60)) > "$T/fx/deadline"; run DRAIN_CAP_HOURS=1 DRAIN_LAST_CALL_MINUTES=10; expect_rc $? 0 "204m is enough"
+setup; echo $((201 * 60)) > "$T/fx/deadline"; run DRAIN_CAP_HOURS=1; expect_fail $? "201m is not enough"
+setup; echo $((204 * 60)) > "$T/fx/deadline"; run DRAIN_CAP_HOURS=1; expect_rc $? 0 "204m is enough"
 
 echo "the defaults: a 24h cap and a 10m last call"
 setup; echo held > "$T/fx/drain"; run; expect_rc $? 0 "exits 0"
@@ -176,10 +186,6 @@ expect_not_called 'disable-eviction' "budgets were never bypassed"
 echo "a record that is not a time is not believed"
 setup; echo true > "$T/fx/unschedulable"; echo garbage > /var/lib/system-upgrade/draining-since-os-patch-hash1; run DRAIN_CAP_HOURS=24; expect_rc $? 0 "exits 0"
 expect_called '^kubectl drain .* --timeout=86400s$' "a whole cap"
-
-echo "the last call is as long as it is set"
-setup; echo held > "$T/fx/drain"; run DRAIN_CAP_HOURS=1 DRAIN_LAST_CALL_MINUTES=3; expect_rc $? 0 "exits 0"
-expect_called '^kubectl drain .* --disable-eviction --timeout=3m$' "3m"
 
 echo "by default etcd is waited for for two hours, then the attempt fails"
 setup; touch "$T/fx/etcd-unhealthy"; run ETCD_WAIT_MINUTES=; expect_fail $? "fails"

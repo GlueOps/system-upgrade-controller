@@ -88,7 +88,7 @@ leave the switch off, or the whole install or Argo CD sync fails.
   cluster and move clusters one at a time.
 - Turn `osPatch.enabled` off, or uninstall the release, only between rounds. Argo CD keeps the Secret
   (it is annotated `Prune=false,Delete=false`), but Helm deletes it along with the role and the
-  ServiceAccount, and a Job whose pod restarts after that hangs with its node cordoned.
+  ServiceAccount, and a Job whose pod restarts after that fails or hangs with its node cordoned.
 - The Plan itself is not part of the chart: copy
   [examples/os-patch-plans.yaml](examples/os-patch-plans.yaml) per cluster. It follows a release
   channel, so publishing a release starts a patch round.

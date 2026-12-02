@@ -11,7 +11,8 @@ One Plan, `os-patch`, takes every node in turn, control-plane nodes and workers 
    [Long-running workloads](#long-running-workloads)).
 3. **Gate again**, since a long drain makes the first check old. Then **patch**: a full
    `apt-get dist-upgrade` on the host, with Kubernetes and the container runtime held back.
-4. **Reboot**, always. When the node is back it is uncordoned, and the next node starts.
+4. **Reboot**, always. When the node is back **and Ready** it is uncordoned, and the next node
+   starts.
 
 - No node starts outside the Plan's `window`; one that has started finishes (see
   [The window](#the-window)).
@@ -52,19 +53,19 @@ which GitHub sees.
 1. Create the channel repository's first release **before** the Plan points at it. Until a release
    exists the Plan does nothing and reports `ResolveFailed`.
 2. Install the chart with `examples/os-patch-values.yaml` (see the [chart README](README.md)).
-3. Copy `examples/os-patch-plans.yaml`, edit the fields marked "cluster", and `kubectl apply -f`
+3. Nodes are taken in no particular order, so a control-plane node can be the first. For a
+   cluster's first rounds, label the nodes you want kept out **before** the Plan exists
+   (`kubectl label node <node> gluekube.io/os-patch=disabled`), and take the label off as
+   confidence grows (see [The first round on a cluster](#the-first-round-on-a-cluster)).
+4. Copy `examples/os-patch-plans.yaml`, edit the fields marked "cluster", and `kubectl apply -f`
    it. In a namespace other than `glueops-core-system-upgrade-controller`, also change the Plan's
    `namespace`. The first round starts at the Plan's next window, or within seconds if a window is
    open.
 
-Nodes are taken in no particular order, so a control-plane node can be the first. For a cluster's
-first rounds, label the nodes you want kept out (`gluekube.io/os-patch=disabled`) and take the
-label off as confidence grows.
-
 **A cluster that still has the two Plans of GlueOps' earlier deployment**
 (`ubuntu-upgrade-masters`, `ubuntu-upgrade-workers`): wait until both are `Complete`, delete them,
-then move to the chart and apply `os-patch`. Not the other way round: the old workers Plan runs a
-script this chart no longer has, and nothing keeps an old Plan and the new one from patching two
+then move to the chart and apply `os-patch`. Not the other way round: both old Plans run scripts
+this chart no longer has, and nothing keeps an old Plan and the new one from patching two
 nodes at once. The new Plan is a new name, so it patches every node once at its next window.
 
 ## When a Job fails
@@ -123,7 +124,12 @@ round seems late.
      round.
 3. Check the node ends up uncordoned and labelled `plan.upgrade.cattle.io/os-patch=<hash>`.
 
-**A node that does not come back from its reboot** fails nothing: its Job neither finishes nor
+**A node that comes back from its reboot but does not become Ready** (a kernel or a network
+plugin that no longer works) fails its Job: the run after the reboot waits 10 minutes for the node
+to be Ready, in each of its attempts, and then stops the round with the node still cordoned. That
+is what keeps a bad update from going through every node.
+
+**A node that does not come back from its reboot** at all fails nothing: its Job neither finishes nor
 fails, the Plan stops, and the first alert is `OSPatchNodeCordonedTooLong` after 2 days
 (`osPatch.prometheusRule.cordonedFor`). Repair the node, or delete the Node object, which removes
 the Job.
@@ -165,6 +171,10 @@ gate, with what is left of its drain cap.
   `APPLYING`**, unless its Job has failed: the Plan would let go of it and start the next node
   while this one is still being patched, and its Job would be deleted part-way. Pause the Plan and
   wait for the node to finish first.
+- **Keep a patched node out of service:** a cordon alone does not last. While the node's finished
+  Job exists (7 days), the controller uncordons the node again at its next look, within 2 hours
+  or at its next restart. Delete the finished Job first (`kubectl -n $NS delete job <job>`), or
+  taint the node.
 - **See where the Plan is:**
   ```sh
   kubectl -n $NS get plan os-patch -o jsonpath='{.status.latestVersion}{"\n"}{.status.applying}{"\n"}{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
@@ -227,7 +237,7 @@ step.
    are honoured, so replicas leave as their replacements become ready. Each evicted pod gets
    `SIGTERM` and its own `terminationGracePeriodSeconds`. A node with nothing slow on it is done in
    minutes.
-2. **At the cap: a last call** of 10 minutes. Budgets no longer count. A pod a budget was still
+2. **At the cap: a last call** of 10 minutes (fixed). Budgets no longer count. A pod a budget was still
    protecting gets `SIGTERM` now and its own grace period, at most the last call.
 3. **Then nothing is waited for.** etcd is checked once more. The Plan's `drain` step passes over
    pods that are already shutting down and removes anything else at once. apt runs, and the
@@ -235,7 +245,8 @@ step.
 
 So a budget, or a long grace period, protects a workload for `DRAIN_CAP_HOURS` and no longer.
 
-- **To change the cap**, change `DRAIN_CAP_HOURS` and the two settings that follow it:
+- **To change the cap**, change `DRAIN_CAP_HOURS` (whole hours, at least 1) and the two settings
+  that follow it:
   `jobActiveDeadlineSecs` (the comment in `examples/os-patch-plans.yaml` gives the sum), and the
   chart value `osPatch.prometheusRule.cordonedFor`, which must stay above the cap + 5h.
 - **A Job that should not be restarted elsewhere needs `podReplacementPolicy: Failed`.** Without
