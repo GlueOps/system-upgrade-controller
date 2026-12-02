@@ -468,8 +468,34 @@ var _ = Describe("Plan Window", Label("window"), func() {
 		By(fmt.Sprintf("creating a Plan at %s whose pods run until they are told to finish", stamp(time.Now())))
 		plan := createPlan(newPlan("version-guard-deleted-", holdScript))
 		first := waitForJobs(plan, 1, time.Minute, "no Job was created")[0]
+		// a Job's status change makes the controller look at the Plan too: let the pod start first
+		Eventually(func() (int32, error) {
+			job, err := e2e.ClientSet.BatchV1().Jobs(plan.Namespace).Get(ctx, first.Name, metav1.GetOptions{})
+			if err != nil {
+				return 0, err
+			}
+			return ptr.Deref(job.Status.Ready, 0), nil
+		}).WithTimeout(time.Minute).WithPolling(2*time.Second).Should(BeEquivalentTo(1), "the pod of Job %s did not start", first.Name)
 		updatePlan(plan, func(p *upgradeapiv1.Plan) { p.Spec.Version = "3.18" })
 		Eventually(planEvents(plan, "Held")).WithTimeout(30*time.Second).Should(HaveLen(1), "the new version should be held")
+		// The controller applies the Plan's Jobs once more for the status write that reports the hold,
+		// and that would create a Job deleted before it again: wait until the Plan has stopped changing.
+		var seen string
+		var since time.Time
+		Eventually(func() (time.Duration, error) {
+			held, err := e2e.GetPlan(plan.Name, metav1.GetOptions{})
+			if err != nil {
+				return 0, err
+			}
+			if !strings.Contains(resolved.GetMessage(held), "Holding") {
+				return 0, nil
+			}
+			if held.ResourceVersion != seen {
+				seen, since = held.ResourceVersion, time.Now()
+			}
+			return time.Since(since), nil
+		}).WithTimeout(time.Minute).WithPolling(time.Second).Should(BeNumerically(">=", 5*time.Second),
+			"the Plan should report the hold and then stay unchanged")
 
 		By(fmt.Sprintf("deleting Job %s at %s: nothing is in progress any more", first.Name, stamp(time.Now())))
 		background := metav1.DeletePropagationBackground

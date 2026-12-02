@@ -11,7 +11,8 @@ drained. Then apt runs on the host, and the node reboots whenever apt changed an
 - Only one node is down at a time across **both** Plans (see [One node at a time](#one-node-at-a-time)).
 - A round, once a node has started on it, finishes before the next one begins.
 
-`NS=glueops-core-system-upgrade-controller` in the commands below.
+`NS=glueops-core-system-upgrade-controller` in the commands below; use your own if the chart is
+installed in another namespace.
 
 ## What is where
 
@@ -33,7 +34,10 @@ which GitHub sees.
    exists a Plan does nothing and reports `ResolveFailed`.
 2. Install the chart with `examples/os-patch-values.yaml` (see the [chart README](README.md)).
 3. Copy `examples/os-patch-plans.yaml`, edit the fields marked "cluster" (the channel is there twice,
-   once per Plan), and `kubectl apply -f` it. The first round starts at the Plans' next window, or
+   once per Plan), and `kubectl apply -f` it. In a namespace other than
+   `glueops-core-system-upgrade-controller`, also change both Plans' `namespace`, and keep the
+   workers Plan's `SUC_NAMESPACE` entry: without it the first worker waits for its own Job, stays
+   cordoned for `WAIT_TIMEOUT_HOURS` and fails. The first round starts at the Plans' next window, or
    within seconds if a window is open.
 
 A cluster that already has these Plans with a fixed `spec.version` is patched again when they switch
@@ -63,7 +67,9 @@ round seems late.
    kubectl -n $NS get jobs
    kubectl -n $NS logs job/<job> --all-containers --prefix
    ```
-   Usual causes: pods still running after the wait (`prepare`), a window `window.sh` can't read,
+   Usual causes: pods still running after the wait (`prepare`; if the log counts one blocking pod
+   on a node with no Job pods, the workers Plan has lost its `SUC_NAMESPACE` entry and the Job is
+   waiting for itself), a window `window.sh` can't read,
    such as a 12h time or an unknown time zone (`prepare`), too little time left before the Job
    deadline (`prepare`, raise `jobActiveDeadlineSecs`), a PodDisruptionBudget blocking the drain
    (`drain`), etcd or a control plane unhealthy (`prepare`), apt or the

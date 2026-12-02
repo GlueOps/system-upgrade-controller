@@ -234,8 +234,10 @@ If it is intended, update SHA256SUMS in the same commit and say so in the PR."
     expect "the alerts keep Prometheus' own templating" '{{ $labels.job_name }}' "${values[@]}"
     expect "the alerts can be left out" "name: os-patch-lock" "${values[@]}" --set osPatch.prometheusRule.enabled=false
     ! grep -q PrometheusRule "${OUT}/check/case.yaml" || die "osPatch.prometheusRule.enabled=false should render no PrometheusRule"
-    NAMESPACE=elsewhere expect-failure "osPatch in another namespace" "osPatch needs the release to be in namespace" --set osPatch.enabled=true
-    NAMESPACE=elsewhere expect-failure "the alerts in another namespace" "osPatch needs the release to be in namespace" --set osPatch.prometheusRule.enabled=true
+    NAMESPACE=elsewhere expect "osPatch in another namespace" "name: os-patch-lock" --set osPatch.enabled=true
+    NAMESPACE=elsewhere expect "the alerts follow the release's namespace" 'kube_job_status_failed{namespace="elsewhere", job_name=~"apply-.*"}' \
+        --set osPatch.enabled=true --set osPatch.prometheusRule.enabled=true
+    ! grep -q "${NAMESPACE}" "${OUT}/check/case.yaml" || die "a release in another namespace should not name ${NAMESPACE}"
 
     diff -u "${CHART}/examples/os-patch-rendered.yaml" <(os-patch-rendered) ||
         die "what examples/os-patch-values.yaml deploys has changed ('-' before, '+' now). This is GlueOps' production

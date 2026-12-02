@@ -73,8 +73,12 @@ those scripts use (the `os-patch-lock` Lease, and `pods/exec` in `kube-system` f
 kube-state-metrics, and the PrometheusRule CRD from prometheus-operator: on a cluster without that CRD,
 leave the switch off, or the whole install or Argo CD sync fails.
 
-- The release must be in namespace `glueops-core-system-upgrade-controller`: the scripts, the alerts
-  and the Plans name it. The render fails anywhere else.
+- GlueOps installs the release in namespace `glueops-core-system-upgrade-controller`, and the example
+  Plans are written for it. Any other namespace works, and the alerts follow the release's namespace,
+  with the example Plans' `namespace` changed, and `serviceAccountName` if `serviceAccount.name`
+  differs. Keep the `SUC_NAMESPACE` entry in the workers Plan's `prepare.envs`: it gives the wait
+  script the Job's namespace, so it can ignore the patch Job's own pod. Without it, outside GlueOps'
+  namespace, the first worker stays cordoned for `WAIT_TIMEOUT_HOURS`, fails, and the Plan stops.
 - [examples/os-patch-values.yaml](examples/os-patch-values.yaml) is the full set of values GlueOps
   deploys with. With it the chart renders the same objects as GlueOps' kustomize deployment:
   [examples/os-patch-rendered.yaml](examples/os-patch-rendered.yaml), which CI keeps in step.
