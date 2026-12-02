@@ -6,7 +6,9 @@
 #      it has started finishes, at whatever hour.
 #   2. The drain, with a hard cap. For DRAIN_CAP_HOURS it is a normal drain: PodDisruptionBudgets
 #      are honoured and each pod has its own terminationGracePeriodSeconds. Then a last call
-#      without budgets. What is left after that is removed by the Plan's drain step, at once.
+#      without budgets. Then nothing is waited for: a pod that is already shutting down is passed
+#      over (the reboot ends it) and anything else is removed at once. The Plan itself only
+#      cordons: the whole drain is here, so that a node that is already patched is not drained.
 #   3. etcd and the control planes again: a long drain makes the first check old.
 set -u
 ETCDCTL="etcdctl --command-timeout=30s --dial-timeout=10s \
@@ -50,7 +52,10 @@ fi
 SINCE="$STATE/draining-since-${SYSTEM_UPGRADE_PLAN_NAME}-${SYSTEM_UPGRADE_PLAN_LATEST_HASH}"
 drain_began() {
   case "$(cat "$SINCE" 2>/dev/null)" in ''|*[!0-9]*) return 1 ;; esac
-  [ "$(kubectl get node "$SYSTEM_UPGRADE_NODE_NAME" -o jsonpath='{.spec.unschedulable}')" = true ]
+  # a failed kubectl must not read as "not cordoned": that would start a new cap
+  cordoned=$(kubectl get node "$SYSTEM_UPGRADE_NODE_NAME" -o jsonpath='{.spec.unschedulable}') ||
+    { echo "could not read the node"; exit 1; }
+  [ "$cordoned" = true ]
 }
 
 healthy() {
@@ -125,7 +130,9 @@ capped_drain() {
   done
   echo "cap reached: budgets no longer count, and what is left has ${LAST_CALL_MINUTES}m"
   drain --disable-eviction --timeout="${LAST_CALL_MINUTES}m" && return 0
-  echo "still not empty: the drain step removes what is left"
+  echo "still not empty: no more waiting"
+  drain --disable-eviction --grace-period=0 --skip-wait-for-delete-timeout=60 --timeout=10m ||
+    echo "the node could not be emptied completely: the reboot ends what is left"
 }
 
 # 1. The gate.
@@ -140,7 +147,7 @@ fi
 cap_end=$(( began + DRAIN_CAP_HOURS * 3600 ))
 
 # A Job killed by its deadline in the middle of apt is the worst place to stop. What is still
-# needed: the rest of the cap, the last call, the Plan's drain step (10m), the second etcd wait,
+# needed: the rest of the cap, the last call, the final sweep (10m), the second etcd wait,
 # and 2h for apt and the reboot.
 cap_left=$(( cap_end - $(date +%s) ))
 [ "$cap_left" -gt 0 ] || cap_left=0

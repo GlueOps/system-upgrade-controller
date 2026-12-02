@@ -348,8 +348,9 @@ Resync report checklist:
     and control-plane nodes could be starved by workers. Nodes go in no particular order.
   - **A hard cap on the drain**, `DRAIN_CAP_HOURS` (24, per cluster), instead of waiting for Job pods:
     budgets and each pod's own grace period count until the cap (the drain is started again if it fails
-    before that), then a short last call without budgets, then the controller's drain step, which waits
-    for nothing (`gracePeriod: 0`, `skipWaitForDeleteTimeout`). The controller's drain settings alone
+    before that), then a short last call without budgets, then a sweep that waits for nothing. All of it
+    is in `prepare.sh`; the Plan only cordons (`cordon: true`), because the controller's own drain
+    step would also run for a node that is already patched and empty it without notice. The controller's drain settings alone
     cannot do this: `drain.gracePeriod` lengthens short grace periods, `skipWaitForDeleteTimeout` does
     not cut a wait that has begun, and a second delete with a shorter grace period does not stop a
     container that is already shutting down (all tested on k3d).

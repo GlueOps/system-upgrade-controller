@@ -15,7 +15,8 @@ mkdir -p "$STATE"
 # The marker holds the boot it was written in. Still in that boot: the reboot did not happen
 # (it failed, or the pod was replaced first), so do it now. Any other boot: the node is back.
 if [ -f "$MARK" ]; then
-  if [ "$(cat "$MARK")" = "$BOOT_ID" ]; then
+  # an empty marker is one that could not be written (a full disk): the reboot did not happen either
+  if [ ! -s "$MARK" ] || [ "$(cat "$MARK")" = "$BOOT_ID" ]; then
     echo "patched for this plan hash but not rebooted yet: rebooting"
     reboot
     sleep infinity
@@ -89,7 +90,8 @@ retry apt-get -y $APT autoremove
 
 # One marker per Plan: an older one would make a hash that comes back look already done.
 rm -f "$STATE/done-${SYSTEM_UPGRADE_PLAN_NAME}-"* "$STATE/draining-since-${SYSTEM_UPGRADE_PLAN_NAME}-"*
-echo "$BOOT_ID" > "$MARK"
+echo "$BOOT_ID" > "$MARK.new"
+mv "$MARK.new" "$MARK"
 sync
 echo "rebooting"
 reboot

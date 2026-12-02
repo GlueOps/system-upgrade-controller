@@ -31,7 +31,7 @@ exit 0'
 case "$*" in
   "get nodes"*) [ -e /t/fx/nodes-error ] && exit 1; cat /t/fx/nodes ;;
   *"get pods -l component=etcd"*) echo pod/etcd-a ;;
-  "get node node-a"*"unschedulable"*) cat /t/fx/unschedulable ;;
+  "get node node-a"*"unschedulable"*) [ -e /t/fx/node-error ] && exit 1; cat /t/fx/unschedulable ;;
   "get node node-a"*) cat /t/fx/node-ready ;;
   *"endpoint health"*) [ ! -e /t/fx/etcd-unhealthy ] ;;
   *"member list"*) cat /t/fx/members ;;
@@ -43,7 +43,8 @@ case "$*" in
       error-once) echo ok > /t/fx/drain; exit 1 ;;
       held) case "$*" in *--disable-eviction*) exit 0 ;; esac
             t=$(printf "%s" "$*" | sed -n "s/.*--timeout=\([0-9]*\)s.*/\1/p"); echo $(( $(cat /t/clock) + ${t:-0} )) > /t/clock; exit 1 ;;
-      stuck) t=$(printf "%s" "$*" | sed -n "s/.*--timeout=\([0-9]*\)s.*/\1/p"); echo $(( $(cat /t/clock) + ${t:-0} )) > /t/clock; exit 1 ;;
+      stuck|stuck-for-good) case "$*" in *--grace-period=0*) [ "$(cat /t/fx/drain)" = stuck ]; exit ;; esac
+            t=$(printf "%s" "$*" | sed -n "s/.*--timeout=\([0-9]*\)s.*/\1/p"); echo $(( $(cat /t/clock) + ${t:-0} )) > /t/clock; exit 1 ;;
     esac ;;
 esac'
 }
@@ -130,7 +131,10 @@ expect_called '^kubectl drain .* --disable-eviction --timeout=10m$' "the last ca
 
 echo "a node that never empties still lets the patch go ahead, after etcd is checked again"
 setup; echo stuck > "$T/fx/drain"; run DRAIN_CAP_HOURS=1; expect_rc $? 0 "exits 0"
-expect_called 'disable-eviction' "the last call ran"
+expect_called '^kubectl drain .* --disable-eviction --timeout=10m$' "the last call ran"
+expect_called '^kubectl drain .* --disable-eviction --grace-period=0 --skip-wait-for-delete-timeout=60 --timeout=10m$' "then a sweep that waits for nothing"
+[ "$(tail -3 "$T/calls" | grep -c 'endpoint health')" -ge 1 ] && ok "etcd is asked after the sweep" || bad "etcd is asked after the sweep"
+setup; echo stuck-for-good > "$T/fx/drain"; run DRAIN_CAP_HOURS=1; expect_rc $? 0 "even a sweep that fails does not hold the node"
 [ "$(health_checks)" = 2 ] && ok "etcd checked again" || bad "etcd checked again (got $(health_checks))"
 
 echo "the health check asks about the whole etcd cluster"
@@ -158,6 +162,11 @@ echo "a node whose drain began in an earlier attempt keeps what is left of its c
 setup; echo true > "$T/fx/unschedulable"
 echo $(( 1000000 - 80000 )) > /var/lib/system-upgrade/draining-since-os-patch-hash1; run DRAIN_CAP_HOURS=24; expect_rc $? 0 "exits 0"
 expect_called '^kubectl drain .* --timeout=6400s$' "the drain has what was left of the cap"
+
+echo "a node that cannot be read fails the attempt: it is not given a new cap"
+setup; touch "$T/fx/node-error"; echo $(( 1000000 - 80000 )) > /var/lib/system-upgrade/draining-since-os-patch-hash1; run DRAIN_CAP_HOURS=24; expect_fail $? "fails"
+expect_not_called '^kubectl drain' "no drain"
+[ "$(cat /var/lib/system-upgrade/draining-since-os-patch-hash1)" = $(( 1000000 - 80000 )) ] && ok "the record is kept" || bad "the record is kept"
 
 echo "a later attempt needs time for what is left of the cap only"
 # 6400s of cap left + last call 10m + drain step 10m + etcd 2m + 2h: about 249m

@@ -42,6 +42,7 @@ expect_called '^apt-get env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l$' 
 expect_called '^reboot' "reboots, although no package changed"
 [ "$(tail -1 "$T/calls")" = "sleep infinity" ] && ok "then waits for the node to go down instead of finishing" || bad "then waits for the node to go down instead of finishing (last call: $(tail -1 "$T/calls"))"
 [ "$(cat "$MARK" 2>/dev/null)" = boot-1 ] && ok "the marker holds the boot it was written in" || bad "the marker holds the boot it was written in"
+[ ! -e "$MARK.new" ] && ok "and was written in one step" || bad "and was written in one step"
 
 echo "a hold that cannot be set stops the run before apt upgrades anything"
 setup; echo 99 > "$T/fail/apt-mark"; run RETRIES=2; rc=$?
@@ -76,6 +77,11 @@ echo "a marker from this boot means the reboot never happened: reboot now"
 setup; echo boot-1 > "$MARK"; run; rc=$?
 expect_called '^reboot' "reboots"
 [ "$(tail -1 "$T/calls")" = "sleep infinity" ] && ok "and waits for the node to go down" || bad "and waits for the node to go down"
+expect_not_called '^apt-get' "no apt"
+
+echo "an empty marker, from a disk that was full, is not taken for a reboot"
+setup; : > "$MARK"; run; rc=$?
+expect_called '^reboot' "reboots"
 expect_not_called '^apt-get' "no apt"
 
 echo "a reboot that fails is not reported as patched"

@@ -88,7 +88,8 @@ Alerts: `OSPatchJobFailed` and `OSPatchNodeCordonedTooLong` (`osPatch.prometheus
 Nothing alerts on a Plan that is paused, abandoned or simply not finishing: look at the Plan when a
 round seems late.
 
-1. **Find it and read the logs.** The steps are the init containers `prepare` and `drain`, then
+1. **Find it and read the logs.** The steps are the init containers `prepare` (the gate and the
+   whole drain) and `cordon`, then
    the `upgrade` container.
    ```sh
    kubectl -n $NS get jobs
@@ -100,8 +101,6 @@ round seems late.
      control-plane nodes" (a member was removed and not re-joined, a stale member is left from a
      replaced node, or a control-plane node is being replaced right now); too little time left
      before the Job deadline (raise `jobActiveDeadlineSecs`).
-   - `drain`: a pod that cannot be removed at all, for example one with a finalizer nothing
-     clears.
    - `upgrade`: a package hold that could not be set, apt or the network failing, a repository
      that cannot be reached, a package that does not configure. On the node: `/var/log/apt/` and
      `/var/log/dpkg.log`.
@@ -123,6 +122,12 @@ round seems late.
      `kubectl -n $NS delete job <job>` so the alert stops. The node is patched again in the new
      round.
 3. Check the node ends up uncordoned and labelled `plan.upgrade.cattle.io/os-patch=<hash>`.
+
+**A Job that fails right after it patched its node.** The reboot always costs the Job one pod, so
+when earlier attempts have used up the retries (a mirror that was down for half an hour, etcd
+unhealthy for hours), the attempt that finally patches and reboots the node is also the one that
+fails the Job. The last pod's log ends in "rebooting" and the node is cordoned. "Retry the node"
+finishes it: the new Job finds the node patched, waits for it to be Ready and uncordons it.
 
 **A node that comes back from its reboot but does not become Ready** (a kernel or a network
 plugin that no longer works) fails its Job: the run after the reboot waits 10 minutes for the node
@@ -171,6 +176,8 @@ gate, with what is left of its drain cap.
   `APPLYING`**, unless its Job has failed: the Plan would let go of it and start the next node
   while this one is still being patched, and its Job would be deleted part-way. Pause the Plan and
   wait for the node to finish first.
+- **A node you had cordoned yourself is uncordoned by its round**: the controller uncordons every
+  node it patches. Label it `gluekube.io/os-patch=disabled` to keep the round away from it.
 - **Keep a patched node out of service:** a cordon alone does not last. While the node's finished
   Job exists (7 days), the controller uncordons the node again at its next look, within 2 hours
   or at its next restart. Delete the finished Job first (`kubectl -n $NS delete job <job>`), or
@@ -230,8 +237,8 @@ To keep everything inside a quiet period, make the window shorter than that peri
 
 Nothing waits for a workload to finish before a node's drain starts. The drain itself is patient,
 up to a hard cap that is set per cluster: `DRAIN_CAP_HOURS` in the Plan's `prepare.envs`, 24 in the
-example. It has three stages; the first two are in `prepare.sh` and the third is the Plan's `drain`
-step.
+example. It has three stages, all in `prepare.sh`; the Plan itself only cordons the node, so a
+node that is already patched is never drained again.
 
 1. **For `DRAIN_CAP_HOURS`: a normal drain**, started again if it fails early. PodDisruptionBudgets
    are honoured, so replicas leave as their replacements become ready. Each evicted pod gets
@@ -239,9 +246,9 @@ step.
    minutes.
 2. **At the cap: a last call** of 10 minutes (fixed). Budgets no longer count. A pod a budget was still
    protecting gets `SIGTERM` now and its own grace period, at most the last call.
-3. **Then nothing is waited for.** etcd is checked once more. The Plan's `drain` step passes over
-   pods that are already shutting down and removes anything else at once. apt runs, and the
-   reboot ends whatever is still running.
+3. **Then nothing is waited for.** A pod that is already shutting down is passed over, and
+   anything else is removed at once. etcd is checked once more, apt runs, and the reboot ends
+   whatever is still running.
 
 So a budget, or a long grace period, protects a workload for `DRAIN_CAP_HOURS` and no longer.
 
@@ -347,6 +354,18 @@ Nothing replaces watching one real round. For the first one:
 7. Rehearse one failure: delete a Job's pod mid-drain, and retry a failed Job as under
    [When a Job fails](#when-a-job-fails).
 8. Note the time per node, and what a node that crosses the end of the window does.
+
+## Control planes and etcd
+
+- The gate wants every control-plane node Ready, every etcd member healthy, and as many voting
+  members as control-plane nodes. That keeps a three-member etcd at three before one of them
+  reboots.
+- **With two members the gate passes and the reboot still costs the quorum**: the API is down
+  until that node is back. That is every round on a cluster with two control planes, and the time
+  between removing a dead control plane and joining its replacement on a cluster of three. Pause
+  the Plan while a control plane is being replaced.
+- While a new control plane is joining, the gate waits: a member that is still a learner counts
+  as unhealthy.
 
 ## Not supported
 
