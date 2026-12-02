@@ -14,17 +14,29 @@ setup() {
   echo "$MEMBERS3" > "$T/fx/members"
   echo 2000000 > "$T/fx/deadline"
   echo ok > "$T/fx/drain"
+  echo '{"spec":{}}' > "$T/fx/plan"
+  : > "$T/fx/unschedulable"
+  : > "$T/fx/sleeps"
   # the script's own clock: `date +%s` and sleep. Every other date call is the real one.
   stub date 'if [ "$*" = "+%s" ]; then cat /t/clock; else exec /bin/date "$@"; fi'
-  stub sleep 'case "$1" in *[!0-9]*) ;; *) echo $(( $(cat /t/clock) + $1 )) > /t/clock ;; esac'
+  # sleep moves the clock. A test can also have the nth sleep run a hook (/t/fx/on-sleep-<n>), and
+  # stop a script that would wait for ever (/t/fx/stop-after-sleeps).
+  stub sleep '
+case "$1" in *[!0-9]*) ;; *) echo $(( $(cat /t/clock) + $1 )) > /t/clock ;; esac
+echo x >> /t/fx/sleeps; n=$(wc -l < /t/fx/sleeps)
+[ -e "/t/fx/on-sleep-$n" ] && sh "/t/fx/on-sleep-$n"
+if [ -e /t/fx/stop-after-sleeps ] && [ "$n" -ge "$(cat /t/fx/stop-after-sleeps)" ]; then kill "$PPID"; fi
+exit 0'
   stub kubectl '
 case "$*" in
   "get nodes"*) [ -e /t/fx/nodes-error ] && exit 1; cat /t/fx/nodes ;;
   *"get pods -l component=etcd"*) echo pod/etcd-a ;;
+  *"get plan"*) cat /t/fx/plan ;;
+  "get node node-a"*) cat /t/fx/unschedulable ;;
   *"endpoint health"*) [ ! -e /t/fx/etcd-unhealthy ] ;;
   *"member list"*) cat /t/fx/members ;;
   *"get pod "*) printf apply-job ;;
-  *"get job "*) printf "{\"spec\":{\"activeDeadlineSeconds\":%s},\"status\":{\"startTime\":\"%s\"}}" "$(cat /t/fx/deadline)" "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" ;;
+  *"get job "*) [ -e /t/fx/job-error ] && { rm /t/fx/job-error; exit 1; }; printf "{\"spec\":{\"activeDeadlineSeconds\":%s},\"status\":{\"startTime\":\"%s\"}}" "$(cat /t/fx/deadline)" "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" ;;
   drain*)
     case "$(cat /t/fx/drain)" in
       ok) exit 0 ;;
@@ -112,5 +124,67 @@ echo "a node that never empties still lets the patch go ahead, after etcd is che
 setup; echo stuck > "$T/fx/drain"; run DRAIN_CAP_HOURS=1; expect_rc $? 0 "exits 0"
 expect_called 'disable-eviction' "the last call ran"
 [ "$(health_checks)" = 2 ] && ok "etcd checked again" || bad "etcd checked again (got $(health_checks))"
+
+echo "the health check asks about the whole etcd cluster"
+setup; run; expect_called 'endpoint health --cluster' "--cluster"
+
+echo "etcd that recovers is waited for"
+setup; touch "$T/fx/etcd-unhealthy"; echo 'rm /t/fx/etcd-unhealthy' > "$T/fx/on-sleep-2"; run; expect_rc $? 0 "exits 0"
+[ "$(drains)" = 1 ] && ok "drains once etcd is back" || bad "drains once etcd is back (got $(drains))"
+
+echo "a Job deadline that cannot be read is asked for again, not ignored"
+setup; touch "$T/fx/job-error"; echo 3600 > "$T/fx/deadline"; run DRAIN_CAP_HOURS=24; expect_fail $? "fails on the deadline once it is read"
+expect_not_called '^kubectl drain' "no drain"
+
+echo "the time a node needs counts the last call and the second etcd wait"
+# cap 1h + last call 10m + drain step 10m + etcd 2m + 2h = 202m
+setup; echo $((201 * 60)) > "$T/fx/deadline"; run DRAIN_CAP_HOURS=1 DRAIN_LAST_CALL_MINUTES=10; expect_fail $? "201m is not enough"
+setup; echo $((204 * 60)) > "$T/fx/deadline"; run DRAIN_CAP_HOURS=1 DRAIN_LAST_CALL_MINUTES=10; expect_rc $? 0 "204m is enough"
+
+echo "the defaults: a 24h cap and a 10m last call"
+setup; echo held > "$T/fx/drain"; run; expect_rc $? 0 "exits 0"
+expect_called '^kubectl drain .* --timeout=86400s$' "24h"
+expect_called '^kubectl drain .* --disable-eviction --timeout=10m$' "10m"
+
+# The window. `date` is the real one for everything but +%s, so these are built around now, in UTC.
+today=$(/bin/date -u +%A | tr 'A-Z' 'a-z')
+tomorrow=$(/bin/date -u -d @$(( $(/bin/date -u +%s) + 86400 )) +%A | tr 'A-Z' 'a-z')
+open_window="{\"spec\":{\"window\":{\"days\":[\"$today\",\"$tomorrow\"],\"startTime\":\"00:00\",\"endTime\":\"23:59:59\",\"timeZone\":\"UTC\"}}}"
+closed_window="{\"spec\":{\"window\":{\"days\":[\"$(/bin/date -u -d @$(( $(/bin/date -u +%s) + 3 * 86400 )) +%A | tr 'A-Z' 'a-z')\"],\"startTime\":\"00:00\",\"endTime\":\"23:59\",\"timeZone\":\"UTC\"}}}"
+
+echo "inside the window the node is drained"
+setup; echo "$open_window" > "$T/fx/plan"; run; expect_rc $? 0 "exits 0"
+[ "$(drains)" = 1 ] && ok "one drain" || bad "one drain (got $(drains))"
+
+echo "outside the window a node that has not started waits, and is not drained"
+setup; echo "$closed_window" > "$T/fx/plan"; echo 5 > "$T/fx/stop-after-sleeps"; run
+expect_not_called '^kubectl drain' "no drain"
+expect_not_called 'endpoint health' "etcd is not even asked yet"
+
+echo "it is drained when the window opens"
+setup; echo "$closed_window" > "$T/fx/plan"; echo "echo '$open_window' > /t/fx/plan" > "$T/fx/on-sleep-3"; run; expect_rc $? 0 "exits 0"
+[ "$(drains)" = 1 ] && ok "one drain" || bad "one drain (got $(drains))"
+
+echo "a window that closes during the etcd wait is waited for again"
+setup; echo "$open_window" > "$T/fx/plan"; touch "$T/fx/etcd-unhealthy"
+echo "echo '$closed_window' > /t/fx/plan; rm /t/fx/etcd-unhealthy" > "$T/fx/on-sleep-1"; echo 6 > "$T/fx/stop-after-sleeps"; run
+expect_not_called '^kubectl drain' "no drain"
+
+echo "a window the script cannot read fails, it does not guess"
+setup; echo '{"spec":{"window":{"days":["monday"],"startTime":"3pm","endTime":"5pm"}}}' > "$T/fx/plan"; run; expect_fail $? "fails"
+expect_not_called '^kubectl drain' "no drain"
+
+echo "a node whose drain began in an earlier attempt does not wait for the window, and keeps its cap"
+setup; echo "$closed_window" > "$T/fx/plan"; echo true > "$T/fx/unschedulable"
+echo $(( 1000000 - 80000 )) > /var/lib/system-upgrade/draining-since-os-patch-hash1; run DRAIN_CAP_HOURS=24; expect_rc $? 0 "exits 0"
+expect_called '^kubectl drain .* --timeout=6400s$' "the drain has what was left of the cap"
+
+echo "but one that was uncordoned since starts from the beginning"
+setup; echo "$closed_window" > "$T/fx/plan"; echo 5 > "$T/fx/stop-after-sleeps"
+echo $(( 1000000 - 80000 )) > /var/lib/system-upgrade/draining-since-os-patch-hash1; run
+expect_not_called '^kubectl drain' "waits for the window: no drain"
+
+echo "the start of a drain is recorded for the attempts that follow"
+setup; run; [ "$(cat /var/lib/system-upgrade/draining-since-os-patch-hash1 2>/dev/null)" = 1000000 ] && ok "recorded" || bad "recorded"
 
 finish

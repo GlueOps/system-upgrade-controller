@@ -106,7 +106,7 @@ Two things are published, both by release tag `<upstream tag>-glueops.<N>`:
 | `scripts/image-exists` | tells the image workflows whether a tag is already on GHCR |
 | `package/Dockerfile` | upstream's, with `unit-test`, `golangci-lint` and `validate` stages appended |
 | `charts/glueops-system-upgrade-controller/` | the fork's chart. `crds/` holds the generated CRD plus one Argo CD annotation, written by `scripts/chart crd` |
-| `charts/glueops-system-upgrade-controller/files/os-patch/` | GlueKube OS patching: the scripts for the `os-patch-scripts` Secret (`prepare.sh`: the etcd gate and the capped drain; `upgrade.sh`: holds, dist-upgrade, reboot) and the alerts |
+| `charts/glueops-system-upgrade-controller/files/os-patch/` | GlueKube OS patching: the scripts for the `os-patch-scripts` Secret (`prepare.sh` with `window.sh`: the gate and the capped drain; `upgrade.sh`: holds, dist-upgrade, reboot) and the alerts |
 | `test/os-patch/`, `scripts/os-patch-test` | tests of those scripts with stubs for kubectl, apt and reboot, run in the images the example Plan uses, plus shellcheck |
 | `charts/glueops-system-upgrade-controller/examples/os-patch-values.yaml` | the values GlueOps deploys with; `os-patch-rendered.yaml` beside it records what they render, and CI fails if that changes (`scripts/chart rendered` rewrites it) |
 | `charts/glueops-system-upgrade-controller/OS-PATCHING.md`, `examples/os-patch-plans.yaml` | the OS patching runbook (the alerts link to it) and the example Plan. Keep both in step with the README's fork section |
@@ -359,10 +359,12 @@ Resync report checklist:
     kubeadm's own instructions do not hold them either.
   - **Always reboot** a patched node, changed or not: simpler and surer than deciding from package lists.
   - **`ignoreUpdates: true`** on the scripts Secret: only a release starts a round.
-  - **The scripts do not check the Plan's window**: the controller's gate is the only check. An earlier
-    second check in the scripts stranded an already drained node until the next window whenever a step
-    was retried. A node that started in the window can therefore begin its drain after it closed, by
-    up to the 2 hours it may wait for etcd.
+  - **`window.sh` stays.** The controller starts no node outside the window, but it keeps a node in
+    `status.applying` and recreates its Job at any hour (a failed Job gone after its 7 days, a Plan
+    edit, a restart). So `prepare.sh` checks the window before a node's first drain. A node whose drain
+    has begun (recorded on the node, and it is still cordoned) is not made to wait again: without that
+    exception a retried step stranded a drained node until the next window. Removing the script was
+    tried on 2026-12-02 and reverted the same day for the first reason.
   - **etcd is checked again after the drain**, because a drain of up to the cap makes the first check
     old; unhealthy for 2 hours then fails that attempt with the node cordoned.
   - Tested: the scripts against stubs in CI (`test/os-patch/`); the capped drain and `ignoreUpdates` on

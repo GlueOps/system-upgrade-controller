@@ -31,6 +31,7 @@ type: Opaque
 data:
   prepare.sh: <files/os-patch>
   upgrade.sh: <files/os-patch>
+  window.sh: <files/os-patch>
 ---
 # Source: system-upgrade-controller/templates/configmap.yaml
 apiVersion: v1
@@ -421,7 +422,7 @@ spec:
         # Catches what the alert above can't: a Job deleted before anyone looked, or a node
         # that never came back. A node is cordoned for its drain (up to the Plan's
         # DRAIN_CAP_HOURS, 24h in the example), apt and the reboot. The time here is the chart's
-        # osPatch.prometheusRule.cordonedFor: keep it above that DRAIN_CAP_HOURS + 3h.
+        # osPatch.prometheusRule.cordonedFor: keep it above that DRAIN_CAP_HOURS + 5h.
         - alert: OSPatchNodeCordonedTooLong
           expr: |
             max by (node) (last_over_time(kube_node_spec_unschedulable[15m])) == 1

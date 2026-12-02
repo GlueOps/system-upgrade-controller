@@ -1,8 +1,9 @@
 #!/bin/sh
 # The Plan's prepare step, before the node is patched and rebooted (upgrade.sh):
 #
-#   1. The gate: etcd and every control plane healthy, and enough time left before the Job's
-#      deadline. The controller has already kept the node from starting outside the Plan's window.
+#   1. The gate: the Plan's window open (window.sh), etcd and every control plane healthy, and
+#      enough time left before the Job's deadline. A node whose drain began in an earlier attempt
+#      of this round does not wait for the window again: it is already out of service.
 #   2. The drain, with a hard cap. For DRAIN_CAP_HOURS it is a normal drain: PodDisruptionBudgets
 #      are honoured and each pod has its own terminationGracePeriodSeconds. Then a last call
 #      without budgets. What is left after that is removed by the Plan's drain step, at once.
@@ -23,14 +24,20 @@ whole_number() {
 whole_number DRAIN_CAP_HOURS "$DRAIN_CAP_HOURS"
 whole_number DRAIN_LAST_CALL_MINUTES "$DRAIN_LAST_CALL_MINUTES"
 [ "$DRAIN_LAST_CALL_MINUTES" -gt 0 ] || { echo "DRAIN_LAST_CALL_MINUTES must be at least 1"; exit 1; }
-# What the drain, apt and the reboot need: the cap, the last call, the Plan's drain step (10m), 2h.
-BUDGET_MINUTES=$(( DRAIN_CAP_HOURS * 60 + DRAIN_LAST_CALL_MINUTES + 10 + 120 ))
-
+STATE=/host/var/lib/system-upgrade
 # upgrade.sh writes this before it reboots the node: this pod is the run after the reboot.
-if [ -f "/host/var/lib/system-upgrade/done-${SYSTEM_UPGRADE_PLAN_NAME}-${SYSTEM_UPGRADE_PLAN_LATEST_HASH}" ]; then
+if [ -f "$STATE/done-${SYSTEM_UPGRADE_PLAN_NAME}-${SYSTEM_UPGRADE_PLAN_LATEST_HASH}" ]; then
   echo "already patched for this plan hash: nothing to do"
   exit 0
 fi
+
+# When this node's drain began, for this plan hash. It only counts while the node is still
+# cordoned: a node someone uncordoned to skip it starts from the beginning.
+SINCE="$STATE/draining-since-${SYSTEM_UPGRADE_PLAN_NAME}-${SYSTEM_UPGRADE_PLAN_LATEST_HASH}"
+drain_began() {
+  [ -s "$SINCE" ] &&
+    [ "$(kubectl get node "$SYSTEM_UPGRADE_NODE_NAME" -o jsonpath='{.spec.unschedulable}')" = true ]
+}
 
 healthy() {
   # Two steps: a failed kubectl must not read as "nothing is NotReady".
@@ -93,9 +100,10 @@ drain() {
     --ignore-daemonsets --delete-emptydir-data --force "$@"
 }
 
+# $1: when the cap ends, in seconds since the epoch
 capped_drain() {
-  echo "draining: budgets and each pod's own grace period count for ${DRAIN_CAP_HOURS}h"
-  end=$(( $(date +%s) + DRAIN_CAP_HOURS * 3600 ))
+  end=$1
+  echo "draining: budgets and each pod's own grace period count for ${DRAIN_CAP_HOURS}h from the start of the drain"
   # a drain also fails on a single API error: only the clock ends this stage
   while left=$(( end - $(date +%s) )); [ "$left" -gt 0 ]; do
     drain --timeout="${left}s" && return 0
@@ -106,9 +114,33 @@ capped_drain() {
   echo "still not empty: the drain step removes what is left"
 }
 
+DIR=$(dirname "$0")
+. "$DIR/window.sh"
+
 # 1. The gate.
-wait_for_etcd
-# A Job killed by its deadline in the middle of apt is the worst place to stop.
+if drain_began; then
+  echo "this node's drain began in an earlier attempt: not waiting for the window again"
+  wait_for_etcd
+  began=$(cat "$SINCE")
+else
+  rm -f "$SINCE"
+  # The etcd wait can outlast the window, so the window is checked again after it.
+  while :; do
+    wait_for_window
+    wait_for_etcd
+    in_window && break
+    echo "the window closed while waiting ($WINDOW_DESC)"
+  done
+  began=$(date +%s)
+fi
+cap_end=$(( began + DRAIN_CAP_HOURS * 3600 ))
+
+# A Job killed by its deadline in the middle of apt is the worst place to stop. What is still
+# needed: the rest of the cap, the last call, the Plan's drain step (10m), the second etcd wait,
+# and 2h for apt and the reboot.
+cap_left=$(( cap_end - $(date +%s) ))
+[ "$cap_left" -gt 0 ] || cap_left=0
+BUDGET_MINUTES=$(( cap_left / 60 + DRAIN_LAST_CALL_MINUTES + 10 + ETCD_WAIT_MINUTES + 120 ))
 until left=$(job_seconds_left); do
   echo "could not read this Job's deadline, retrying in 60s"
   sleep 60
@@ -120,7 +152,9 @@ if [ -n "$left" ] && [ "$left" -lt $(( BUDGET_MINUTES * 60 )) ]; then
 fi
 
 # 2. The drain.
-capped_drain
+mkdir -p "$STATE"
+[ -s "$SINCE" ] || { rm -f "$STATE/draining-since-${SYSTEM_UPGRADE_PLAN_NAME}-"*; echo "$began" > "$SINCE"; }
+capped_drain "$cap_end"
 
 # 3. The node is empty now, and goes down next.
 echo "drained: checking etcd and the control planes again before the node goes down"

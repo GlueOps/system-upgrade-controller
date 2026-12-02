@@ -7,9 +7,13 @@ MARK=/var/lib/system-upgrade/done-os-patch-hash1
 setup() {
   reset
   echo boot-1 > "$T/boot_id"
-  printf 'kubelet\ncontainerd.io\nlibssl3\n' > "$T/installed"
-  # /t/fail/apt-get-<word> fails only the calls that contain that word
-  stub apt-get 'for w in update dist-upgrade autoremove; do case "$*" in *" $w"*) [ -e "/t/fail/apt-get-$w" ] && exit 100 ;; esac; done; exit 0'
+  printf 'kubeadm\nkubelet\nkubectl\ncontainerd.io\nlibssl3\n' > "$T/installed"
+  # /t/fail/apt-get-<word> holds how many times the calls that contain that word fail
+  stub apt-get '
+echo "apt-get env DEBIAN_FRONTEND=${DEBIAN_FRONTEND:-} NEEDRESTART_MODE=${NEEDRESTART_MODE:-}" >> /t/calls
+for w in update dist-upgrade autoremove; do case "$*" in *" $w"*)
+  f="/t/fail/apt-get-$w"; if [ -s "$f" ] && [ "$(cat "$f")" -gt 0 ]; then echo $(( $(cat "$f") - 1 )) > "$f"; exit 100; fi ;;
+esac; done; exit 0'
   stub apt-mark
   stub dpkg
   # one "installed" line per architecture the package is installed for
@@ -28,12 +32,15 @@ echo "a first run holds, patches, marks and reboots"
 setup; run; rc=$?
 expect_rc "$rc" 0 "exits 0 after the stubbed reboot"
 expect_called '^dpkg --force-confold --force-confdef --configure -a$' "finishes half-configured packages without prompts"
-expect_called '^apt-mark hold kubelet$' "holds an installed Kubernetes package"
-expect_called '^apt-mark hold containerd.io$' "holds the container runtime"
+for p in kubeadm kubelet kubectl containerd.io; do
+  expect_called "^apt-mark hold $p\$" "holds $p"
+done
 expect_not_called '^apt-mark hold docker-ce$' "does not try to hold a package that is not installed"
 expect_called '^apt-get .*APT::Update::Error-Mode=any update$' "the update refuses stale package lists"
-expect_called 'dist-upgrade' "runs the dist-upgrade"
+expect_called '^apt-get -y .*--force-confold .*dist-upgrade$' "runs the dist-upgrade, unattended and keeping changed config files"
+expect_called '^apt-get env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l$' "apt asks no questions and restarts no services"
 expect_called '^reboot' "reboots, although no package changed"
+[ "$(tail -1 "$T/calls")" = "sleep infinity" ] && ok "then waits for the node to go down instead of finishing" || bad "then waits for the node to go down instead of finishing (last call: $(tail -1 "$T/calls"))"
 [ "$(cat "$MARK" 2>/dev/null)" = boot-1 ] && ok "the marker holds the boot it was written in" || bad "the marker holds the boot it was written in"
 
 echo "a hold that cannot be set stops the run before apt upgrades anything"
@@ -50,10 +57,13 @@ expect_called 'dist-upgrade' "goes on to the dist-upgrade"
 
 for step in update dist-upgrade autoremove; do
   echo "apt-get $step failing means no marker and no reboot"
-  setup; touch "$T/fail/apt-get-$step"; run RETRIES=2; rc=$?
+  setup; echo 99 > "$T/fail/apt-get-$step"; run RETRIES=2; rc=$?
   expect_fail "$rc" "the run fails"
   expect_not_called '^reboot' "no reboot"
   [ ! -e "$MARK" ] && ok "no marker" || bad "no marker"
+  echo "apt-get $step failing once is tried again"
+  setup; echo 1 > "$T/fail/apt-get-$step"; run; expect_rc $? 0 "succeeds"
+  expect_called '^reboot' "reboots"
 done
 
 echo "the run after the reboot reports success and touches nothing"
@@ -65,6 +75,7 @@ expect_not_called '^reboot' "no reboot"
 echo "a marker from this boot means the reboot never happened: reboot now"
 setup; echo boot-1 > "$MARK"; run; rc=$?
 expect_called '^reboot' "reboots"
+[ "$(tail -1 "$T/calls")" = "sleep infinity" ] && ok "and waits for the node to go down" || bad "and waits for the node to go down"
 expect_not_called '^apt-get' "no apt"
 
 echo "a reboot that fails is not reported as patched"
@@ -83,6 +94,16 @@ setup; echo "libssl3 curl kubelet" > /var/lib/system-upgrade/client-holds; run H
 expect_called '^apt-mark hold libssl3$' "holds the extra package"
 expect_called '^apt-mark unhold curl$' "releases a package dropped from the list"
 expect_not_called '^apt-mark unhold kubelet$' "never releases a Kubernetes package, even if it was listed once"
+[ "$(cat /var/lib/system-upgrade/client-holds)" = libssl3 ] && ok "remembers the extra holds for the next round" || bad "remembers the extra holds for the next round (got: $(cat /var/lib/system-upgrade/client-holds))"
+
+echo "a release that fails is tried again at the next round"
+setup; echo "curl" > /var/lib/system-upgrade/client-holds
+stub apt-mark 'case "$1" in unhold) exit 100 ;; esac'; run; expect_rc $? 0 "the round goes on"
+grep -qw curl /var/lib/system-upgrade/client-holds && ok "still remembered" || bad "still remembered"
+
+echo "the start of the drain is forgotten once the node is patched"
+setup; echo 1 > /var/lib/system-upgrade/draining-since-os-patch-hash1; run
+[ ! -e /var/lib/system-upgrade/draining-since-os-patch-hash1 ] && ok "removed" || bad "removed"
 
 echo "a package installed for two architectures is still held"
 setup; printf 'libc6\nlibc6\n' >> "$T/installed"; run HOLD_PACKAGES=libc6

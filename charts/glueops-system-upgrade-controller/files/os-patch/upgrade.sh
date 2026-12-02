@@ -55,10 +55,12 @@ installed() {
 
 # Client holds: release packages dropped from the list (never GlueKube's own), hold the rest.
 touch "$STATE/client-holds"
+still_held=""
 for p in $(cat "$STATE/client-holds"); do
   case " $HOLD_PACKAGES $BASE_HOLDS " in
     *" $p "*) ;;
-    *) apt-mark unhold "$p" || true ;;
+    # a release that fails (a lock, a package that is gone) is tried again at the next round
+    *) apt-mark unhold "$p" || still_held="$still_held $p" ;;
   esac
 done
 # A hold that fails stops the run: a dist-upgrade takes whatever is not held.
@@ -69,7 +71,7 @@ for p in $BASE_HOLDS $HOLD_PACKAGES; do
     echo "not installed, nothing to hold: $p"
   fi
 done
-echo "$HOLD_PACKAGES" > "$STATE/client-holds"
+echo "$HOLD_PACKAGES$still_held" > "$STATE/client-holds"
 
 # Error-Mode=any: a source that can't be fetched (no network, bad mirror) fails the run. By default
 # apt-get update exits 0 with stale lists, and the node would be marked patched with nothing new.
@@ -86,7 +88,7 @@ retry apt-get -y $APT autoremove
 # nothing.
 
 # One marker per Plan: an older one would make a hash that comes back look already done.
-rm -f "$STATE/done-${SYSTEM_UPGRADE_PLAN_NAME}-"*
+rm -f "$STATE/done-${SYSTEM_UPGRADE_PLAN_NAME}-"* "$STATE/draining-since-${SYSTEM_UPGRADE_PLAN_NAME}-"*
 echo "$BOOT_ID" > "$MARK"
 sync
 echo "rebooting"

@@ -27,8 +27,8 @@ spec:
   concurrency: 1
   exclusive: true                # no other Plan's Job on a node while this one patches it
   # 9d: up to 7d for the next window (one day a week) + up to 2h etcd wait + the drain
-  # (DRAIN_CAP_HOURS, its last call and drain.timeout) + etcd again + apt and reboot (2h).
-  # cluster: with another cap, keep above (max gap between windows) + DRAIN_CAP_HOURS + 9h.
+  # (DRAIN_CAP_HOURS, its last call and drain.timeout) + up to 2h etcd again + apt and reboot (2h).
+  # cluster: with another cap, keep above (max gap between windows) + DRAIN_CAP_HOURS + 11h.
   jobActiveDeadlineSecs: 777600
   postCompleteDelay: "3m"        # let a rebooted node settle before the next one starts
   # cluster: the release channel, https://github.com/<org>/<repository>/releases/latest. Publishing a
@@ -37,8 +37,8 @@ spec:
   tolerations:
     - operator: Exists
   serviceAccountName: glueops-core-system-upgrade-controller
-  # cluster: days are OR (any listed day, startTime-endTime each). No node starts outside the
-  # window; one that has started carries on when it closes.
+  # cluster: days are OR (any listed day, startTime-endTime each), times HH:MM. No node's drain
+  # starts outside the window; one that is draining or patching carries on when it closes.
   window:
     days: ["monday", "wednesday", "friday"]
     startTime: "09:00"
@@ -55,8 +55,7 @@ spec:
     force: true
     ignoreDaemonSets: true
     # This step runs after the capped drain in prepare and does not wait for what that left
-    # behind: budgets do not count, a pod that is already shutting down is passed over, and
-    # anything else is removed at once.
+    # behind: budgets do not count, and whatever is still there is removed with no grace period.
     disableEviction: true
     gracePeriod: 0
     skipWaitForDeleteTimeout: 60

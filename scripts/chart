@@ -243,10 +243,10 @@ check-os-patch() {
     deadline=$(sed -n 's/^  jobActiveDeadlineSecs: \([0-9][0-9]*\) *\(#.*\)\{0,1\}$/\1/p' "${plan}")
     [ -n "${cap}" ] && [ -n "${deadline}" ] || die "could not read the example Plan's DRAIN_CAP_HOURS or jobActiveDeadlineSecs"
     grep -qx '    timeout: 10m' "${plan}" || die "the example Plan's drain.timeout should be 10m: prepare.sh counts on it for the time a node needs"
-    [ "${deadline}" -ge "$((7 * 86400 + cap * 3600 + 9 * 3600))" ] || die "jobActiveDeadlineSecs ${deadline} is below 7d + DRAIN_CAP_HOURS + 9h"
+    [ "${deadline}" -ge "$((7 * 86400 + cap * 3600 + 11 * 3600))" ] || die "jobActiveDeadlineSecs ${deadline} is below 7d + DRAIN_CAP_HOURS + 11h"
     grep -qx '    disableEviction: true' "${plan}" && grep -qx '    gracePeriod: 0' "${plan}" && grep -qx '    skipWaitForDeleteTimeout: 60' "${plan}" ||
         die "the example Plan's drain step should wait for nothing: disableEviction, gracePeriod 0 and skipWaitForDeleteTimeout 60"
-    [ "$(sed -n 's/^    cordonedFor: \([0-9]*\)d$/\1/p' "${CHART}/values.yaml")" -ge "$(((cap + 3 + 23) / 24))" ] || die "osPatch.prometheusRule.cordonedFor in values.yaml is below the example Plan's DRAIN_CAP_HOURS + 3h"
+    [ "$(sed -n 's/^    cordonedFor: \([0-9]*\)d$/\1/p' "${CHART}/values.yaml")" -ge "$(((cap + 5 + 23) / 24))" ] || die "osPatch.prometheusRule.cordonedFor in values.yaml is below the example Plan's DRAIN_CAP_HOURS + 5h"
     echo "ok: the example Plan's scripts exist, and its cap and deadline agree"
     expect "the cordoned alert's time is a value" "for: 3d" "${values[@]}" --set osPatch.prometheusRule.cordonedFor=3d
     grep -qF "for more than 3d" "${OUT}/check/case.yaml" || die "the cordoned alert's summary should name osPatch.prometheusRule.cordonedFor"

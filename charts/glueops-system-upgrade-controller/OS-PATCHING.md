@@ -5,8 +5,8 @@ cluster by the [GlueOps fork](../../README.md#glueops-fork) of system-upgrade-co
 
 One Plan, `os-patch`, takes every node in turn, control-plane nodes and workers alike:
 
-1. **Gate.** etcd and every control plane are healthy, and the Job has enough time left. The
-   controller has already kept the node from starting outside the Plan's window.
+1. **Gate.** The window is open, etcd and every control plane are healthy, and the Job has enough
+   time left.
 2. **Drain**, with a hard cap (24h in the example): until the cap, PodDisruptionBudgets and each
    pod's own grace period are honoured; after it the node is emptied regardless (see
    [Long-running workloads](#long-running-workloads)).
@@ -27,14 +27,14 @@ installed in another namespace.
 | Path | What | Applied by |
 |---|---|---|
 | this chart, with [examples/os-patch-values.yaml](examples/os-patch-values.yaml) | The controller, the `os-patch-scripts` Secret built from [files/os-patch](files/os-patch), the role the scripts need, and the alerts. The same for every cluster. | Argo CD or Helm, see the [chart README](README.md) |
-| [examples/os-patch-plans.yaml](examples/os-patch-plans.yaml) | The Plan with a cluster's settings: channel, window, the drain cap, patch mode, extra holds. | `kubectl apply`, per cluster |
+| [examples/os-patch-plans.yaml](examples/os-patch-plans.yaml) | The Plan with a cluster's settings: channel, window, the drain cap, extra holds. | `kubectl apply`, per cluster |
 | the release channel | A public GitHub repository. The Plan's `spec.channel` is its `releases/latest` link, and a release there starts a round. | whoever publishes releases |
 
 The scripts, in the order a node runs them:
 
 | Script | Step | What it does |
 |---|---|---|
-| `prepare.sh` | `prepare` | The gate (control-plane nodes Ready, every etcd member healthy and as many voting members as control-plane nodes, time left before the Job's deadline), the capped drain, then the etcd and control-plane check once more. |
+| `prepare.sh`, with `window.sh` | `prepare` | The gate (the window, control-plane nodes Ready, every etcd member healthy and as many voting members as control-plane nodes, time left before the Job's deadline), the capped drain, then the etcd and control-plane check once more. |
 | `upgrade.sh` | `upgrade` | Holds, `apt-get dist-upgrade`, the marker file, the reboot. |
 
 **Whoever can change the `os-patch-scripts` Secret runs code as root on every node at the next
@@ -72,14 +72,16 @@ nodes at once. The new Plan is a new name, so it patches every node once at its 
 A Job fails when a step keeps failing (`SYSTEM_UPGRADE_JOB_BACKOFF_LIMIT`, 3 in the example values)
 or when it hits `jobActiveDeadlineSecs`. Then:
 
-- the node **stays cordoned** if it failed after its drain began (the log of `prepare` says
-  "draining"); one that failed at the gate was never cordoned,
+- the node **stays cordoned** if it failed after its drain began; one that only ever failed at the
+  gate was never cordoned. `kubectl get node <node>` says which: the Job's log shows its last pod
+  only,
 - the Plan **stops**: the failed node keeps its turn, and no other node is patched until it is
   dealt with,
 - a newer release **waits**: the round is not complete,
 - the node is **not retried** while the failed Job exists. The Job and its pod logs are kept for 7
-  days; after that the alert clears by itself and the node is retried at the next change to the
-  Plan.
+  days; after that the alert clears by itself, and the next change to the Plan, at whatever hour,
+  starts the node again. One that was never drained then waits for the window; one that was is
+  patched at once.
 
 Alerts: `OSPatchJobFailed` and `OSPatchNodeCordonedTooLong` (`osPatch.prometheusRule.enabled`).
 Nothing alerts on a Plan that is paused, abandoned or simply not finishing: look at the Plan when a
@@ -105,8 +107,9 @@ round seems late.
 2. **Fix the cause**, then choose one:
    - **Retry the node:** `kubectl -n $NS delete job <job>`, then
      `kubectl -n $NS rollout restart deploy/system-upgrade-controller`. The Job is recreated within
-     seconds and carries on, even outside the window. (On a Plan that was paused or abandoned since
-     the failure, it is recreated at the next window instead.)
+     seconds, even outside the window: a node whose drain had begun carries on at once, and one
+     that was never drained waits for the window. (On a Plan that was paused or abandoned since the
+     failure, the Job is recreated at the next window instead.)
    - **Skip this node for now:** `kubectl label node <node> gluekube.io/os-patch=disabled`,
      `kubectl uncordon <node>`, and `kubectl -n $NS delete job <job>`. The Plan moves on to its next
      node, and deleting the Job stops the alert and lets the node be patched once the label is
@@ -124,7 +127,7 @@ fails, the Plan stops, and the first alert is `OSPatchNodeCordonedTooLong` after
 the Job.
 
 **A Job whose pod is lost during the drain** (evicted, or its node goes away) starts again from the
-gate, and its drain cap starts again with it.
+gate without waiting for the window again, and with what is left of its drain cap.
 
 ## Day to day
 
@@ -197,16 +200,21 @@ window:
   timeZone: "UTC"                           # an IANA name, e.g. Europe/Paris
 ```
 
-The controller starts no node outside the window, and that is the only place the window is
-checked.
+The controller starts no node outside the window. It does keep a node it has already started,
+and recreates that node's Job at any hour (after a failure, a Plan edit, a restart), so
+`prepare.sh` checks the window itself (`window.sh`) before it starts a node's drain, and again if
+it had to wait for etcd:
 
-- The window decides when a node may **start**. A node that has started carries on when the window
-  closes: it can wait up to 2 hours for etcd, and a drain that waits hours for a pod to shut down
-  patches and reboots the node whenever that pod is done. Both can end outside the window.
+- **A node that has not begun to drain waits for the window**, however its Job came about.
+- **A node that has begun to drain carries on**, in the same attempt or a later one: it is out of
+  service already. A drain that waits hours for a pod to shut down patches and reboots the node
+  whenever that pod is done, which can be outside the window.
 - The run after the reboot waits for nothing (the `done-*` marker): the node is uncordoned at once.
 
 A round can take several windows. Keep `jobActiveDeadlineSecs` above the longest wait (see the
-comments in `examples/os-patch-plans.yaml`).
+comment in `examples/os-patch-plans.yaml`). The script reads the window from the Plan on every
+check, so an edit applies to a node already waiting. Times are `HH:MM`; a 12-hour time or a time
+zone that is not in the node's `/usr/share/zoneinfo` fails the Job instead of guessing.
 
 ## Long-running workloads
 
@@ -221,14 +229,14 @@ step.
    minutes.
 2. **At the cap: a last call** of 10 minutes. Budgets no longer count. A pod a budget was still
    protecting gets `SIGTERM` now and its own grace period, at most the last call.
-3. **Then nothing is waited for.** The Plan's `drain` step removes whatever is left, with no grace
-   period. etcd is checked once more, apt runs, and the node reboots.
+3. **Then nothing is waited for.** etcd is checked once more, the Plan's `drain` step removes
+   whatever is left, with no grace period, apt runs, and the node reboots.
 
 So a budget, or a long grace period, protects a workload for `DRAIN_CAP_HOURS` and no longer.
 
 - **To change the cap**, change `DRAIN_CAP_HOURS` and the two settings that follow it:
   `jobActiveDeadlineSecs` (the comment in `examples/os-patch-plans.yaml` gives the sum), and the
-  chart value `osPatch.prometheusRule.cordonedFor`, which must stay above the cap + 3h.
+  chart value `osPatch.prometheusRule.cordonedFor`, which must stay above the cap + 5h.
 - **A Job that should not be restarted elsewhere needs `podReplacementPolicy: Failed`.** Without
   it Kubernetes creates a replacement pod as soon as the old one starts shutting down and counts
   the old one as failed, even when it then finishes cleanly. With it, a pod that exits 0 before the
