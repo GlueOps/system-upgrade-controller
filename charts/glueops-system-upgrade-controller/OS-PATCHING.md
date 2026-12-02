@@ -213,9 +213,6 @@ So a budget, or a long grace period, protects a workload for `DRAIN_CAP_HOURS` a
   away), the next attempt starts from the top, and waits for the window with the node cordoned and
   the lock held: both Plans stop, and `OSPatchNodeCordonedTooLong` is the first alert.
 
-The Secret still carries `wait-for-jobs.sh`. The example Plans do not use it, and removing it would
-start a patch round.
-
 ## One node at a time
 
 `exclusive: true` only keeps two Jobs off the same node, and `concurrency: 1` counts each Plan's own

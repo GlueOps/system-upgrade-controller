@@ -337,10 +337,11 @@ Resync report checklist:
   Prometheus' `{{ $labels.x }}` needs no escaping.
 - GlueKube OS patching (scripts Secret, its two roles, alerts) is in the chart behind `osPatch.*`.
   GlueOps installs it in namespace `glueops-core-system-upgrade-controller`; it renders in any namespace
-  (a chart user asked, 2026-12-02). Only `wait-for-jobs.sh`, which the example Plans do not use, names
-  GlueOps' namespace, as the default of `SUC_NAMESPACE`; the scripts are not changed for this. The scripts were taken unchanged from
-  GlueOps/old-system-upgrade-controller at `a6a938f`, which is what was deployed, so moving a cluster to
-  the chart starts no round. `window.sh` overlaps with the patched controller's window gate but still holds a node that waited for
+  (a chart user asked, 2026-12-02). The scripts come from
+  GlueOps/old-system-upgrade-controller at `a6a938f`, which is what was deployed, less `wait-for-jobs.sh`,
+  removed with the owner's agreement on 2026-12-02 once the workers Plan stopped using it. The Secret
+  therefore differs from the old deployment's, and a cluster that moves to the chart starts a patch
+  round. `window.sh` overlaps with the patched controller's window gate but still holds a node that waited for
   etcd or the lock past the window, and stays until it is
   removed on purpose. The runbook the alerts point to
   (`OS-PATCHING.md`) and the example Plans (`examples/os-patch-plans.yaml`) are in the chart's
@@ -356,7 +357,7 @@ Resync report checklist:
   started again if it fails before that), then a short last call without budgets, then the controller's
   drain step, which does not wait (`gracePeriod: 0`, `skipWaitForDeleteTimeout`). The
   capped drain is a few lines of shell in the Plan's `prepare.args`, not a script in the Secret, so that
-  it starts no patch round; `wait-for-jobs.sh` stays in the Secret, unused, for the same reason.
+  changing it never starts a patch round.
   Tested on k3d (Kubernetes 1.35, kubectl 1.35) with seconds for hours: a pod ignoring SIGTERM dies on
   its own grace period, a budget that allows nothing holds until the cap, a Job pod with a longer grace
   period is passed over after the last call and the patch goes ahead. Found on the way: `drain.gracePeriod` alone lengthens short

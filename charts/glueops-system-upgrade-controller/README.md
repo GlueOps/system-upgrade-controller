@@ -79,8 +79,8 @@ leave the switch off, or the whole install or Argo CD sync fails.
   with the example Plans' `namespace` changed, and `serviceAccountName` if `serviceAccount.name`
   differs.
 - [examples/os-patch-values.yaml](examples/os-patch-values.yaml) is the full set of values GlueOps
-  deploys with. With it the chart renders the same objects as GlueOps' kustomize deployment:
-  [examples/os-patch-rendered.yaml](examples/os-patch-rendered.yaml), which CI keeps in step.
+  deploys with. [examples/os-patch-rendered.yaml](examples/os-patch-rendered.yaml) records what the
+  chart renders with it, and CI keeps that in step.
 - **The Plans hash the Secret.** A chart version that changes any script starts a patch round on every
   node when a cluster upgrades to it. Pin the chart version per cluster and move clusters one at a time.
   The scripts changed in a chart version if the commits since the previous release touch
@@ -133,8 +133,8 @@ running Job goes, and without the roles the next Jobs fail. So:
 2. Keep the Application's name and destination namespace. Set `serviceAccount.name` to the one deployed
    today, and `namespace.create: true` with the `Prune=false,Delete=false` annotation. For GlueOps'
    deployment use `examples/os-patch-values.yaml`, which also sets `osPatch.enabled`. The chart's object
-   names are the deployed ones, so everything is adopted in place, and the Secret's contents do not
-   change, so no patch round starts.
+   names are the deployed ones, so everything is adopted in place. The scripts Secret differs from
+   that deployment's, so the Plans start a patch round at their next window.
 3. Turn automated pruning off, change the Application's `source` to the chart, and look at
    `argocd app diff`.
 4. Sync, and check that the Namespace and the CRD are in sync and that nothing you want to keep is

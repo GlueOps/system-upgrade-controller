@@ -31,7 +31,6 @@ data:
   check-etcd.sh: <files/os-patch>
   lock.sh: <files/os-patch>
   upgrade.sh: <files/os-patch>
-  wait-for-jobs.sh: <files/os-patch>
   window.sh: <files/os-patch>
 ---
 # Source: system-upgrade-controller/templates/configmap.yaml
