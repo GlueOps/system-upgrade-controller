@@ -22,7 +22,7 @@ installed in another namespace.
 | Path | What | Applied by |
 |---|---|---|
 | this chart, with [examples/os-patch-values.yaml](examples/os-patch-values.yaml) | The controller, the `os-patch-scripts` Secret built from [files/os-patch](files/os-patch), the roles the scripts need, and the alerts. The same for every cluster. | Argo CD or Helm, see the [chart README](README.md) |
-| [examples/os-patch-plans.yaml](examples/os-patch-plans.yaml) | The two Plans (control-plane nodes and workers) with a cluster's settings: channel, patch mode, holds, window, wait timeout. | `kubectl apply`, per cluster |
+| [examples/os-patch-plans.yaml](examples/os-patch-plans.yaml) | The two Plans (control-plane nodes and workers) with a cluster's settings: channel, patch mode, holds, window, the cap on how long a pod may take to shut down. | `kubectl apply`, per cluster |
 | the release channel | A public GitHub repository. Each Plan's `spec.channel` is its `releases/latest` link, and a release there starts a round. | whoever publishes releases |
 
 **Whoever can publish a release in the channel repository can make every cluster that follows it
@@ -49,7 +49,7 @@ to a channel, unless the channel's newest release has exactly that version as it
 A Job fails when a step keeps failing (`SYSTEM_UPGRADE_JOB_BACKOFF_LIMIT`, 3 in the example values), for example a
 drain that runs out of `drain.timeout` each time, or when it hits `jobActiveDeadlineSecs`. Then:
 
-- the node **stays cordoned** (a control-plane node that failed its etcd check was never cordoned),
+- the node **stays cordoned** (a node that failed in `prepare`, before its drain, was never cordoned),
 - the Plan **stops**: no other node of that Plan is patched until this one is dealt with,
 - if it failed after taking the lock (drain or upgrade), **the other Plan stops too**,
 - a newer release **waits**: the round is not complete,
@@ -68,8 +68,8 @@ round seems late.
    kubectl -n $NS get jobs
    kubectl -n $NS logs job/<job> --all-containers --prefix
    ```
-   Usual causes: a pod that takes longer to shut down than `drain.timeout` (`drain`: "global
-   timeout reached"), a window `window.sh` can't read,
+   Usual causes: a pod that is still there when `drain.timeout` runs out (`drain`: "global timeout
+   reached" or "context deadline exceeded", depending on the kubectl version), a window `window.sh` can't read,
    such as a 12h time or an unknown time zone (`prepare`), too little time left before the Job
    deadline (`prepare`, raise `jobActiveDeadlineSecs`), a PodDisruptionBudget blocking the drain
    (`drain`), etcd or a control plane unhealthy (`prepare`), apt or the
@@ -117,7 +117,7 @@ Node object, which frees the lock and removes the Job.
   That is harmless while the pod is still waiting in `prepare`, and dangerous in the middle of apt. So either check what the Job is doing first
   (`kubectl -n $NS logs job/<job> --all-containers --prefix --tail=20`), or pause the Plan, wait
   until `APPLYING` is empty, edit, and take the pause off. A node whose drain is waiting for a
-  pod to shut down counts as in progress, so that can take as long as `drain.timeout`:
+  pod to shut down counts as in progress, and so does one waiting in `prepare` for the lock or the next window, so that can take days:
   ```sh
   kubectl -n $NS get plans -o custom-columns=NAME:.metadata.name,APPLYING:.status.applying
   ```
@@ -179,26 +179,34 @@ every check, so an edit applies to a node already waiting. The time zone comes f
 
 ## Long-running workloads
 
-Nothing waits for a workload to finish before the drain starts. What protects long-running work is
-its own `terminationGracePeriodSeconds`: the drain evicts the pod, the pod gets `SIGTERM` at once
-and has that long to finish or checkpoint, and the drain waits for it before the node is patched.
+Nothing waits for a workload to finish before the drain starts. The drain sends every pod on the
+node `SIGTERM` at once, waits, and kills what is still running after `drain.gracePeriod` in the
+workers Plan: 24 hours in the example. That is the hard cap, set per cluster.
 
-- **`drain.timeout` in the workers Plan must be above the longest grace period** (25h in the
-  example, for 24h). A pod is never cut short by the timeout, but a drain that gives up fails that
-  attempt of the patch Job, and after `SYSTEM_UPGRADE_JOB_BACKOFF_LIMIT` more the Job fails.
+- **The cap replaces each pod's own `terminationGracePeriodSeconds`**, in both directions. A pod
+  with a longer one is killed at the cap. A pod with a shorter one gets the whole cap too: one that
+  ignores `SIGTERM`, which Kubernetes would normally kill after its own 30 seconds, holds the node
+  for the full cap. A pod that exits on `SIGTERM` is gone at once, as always.
+- **To change the cap**, change `drain.gracePeriod` and the settings that follow it:
+  `drain.timeout` (cap + 1h), the workers Plan's `DISRUPTION_BUDGET_MINUTES` (timeout + 2h), both
+  Plans' `jobActiveDeadlineSecs`, and the `for` of the `OSPatchNodeCordonedTooLong` alert, which
+  must stay above the timeout + 2h.
+- **PodDisruptionBudgets are not honoured** (`drain.disableEviction`): pods are deleted, not
+  evicted, so no budget can stop a round. Replicas of one application that share a node go down
+  together.
 - **A Job that should not be restarted elsewhere needs `podReplacementPolicy: Failed`.** Without
-  it Kubernetes creates a replacement pod as soon as the old one starts shutting down and counts the
-  old one as failed, even when it then finishes cleanly. With it, a pod that exits 0 inside its
-  grace period completes its Job (both tested on Kubernetes 1.35).
-- A pod that exits on `SIGTERM` straight away is not protected by its grace period.
-- A PodDisruptionBudget that allows no disruption blocks the drain until `drain.timeout`.
+  it Kubernetes creates a replacement pod as soon as the old one starts shutting down and counts
+  the old one as failed, even when it then finishes cleanly. With it, a pod that exits 0 before the
+  cap completes its Job; one killed at the cap counts as failed.
+- **If a drain still runs out of `drain.timeout`** (a pod stuck terminating, for example on a
+  volume that will not detach), that attempt fails and the next one starts from `prepare`, which
+  waits for the window. Until then the node is cordoned and keeps the lock, so both Plans stop, the
+  Job is still active, and `OSPatchNodeCordonedTooLong` is the first alert. Find the pod with
+  `kubectl get pods -A --field-selector spec.nodeName=<node>`, deal with it, then delete the Job
+  and restart the controller as under [When a Job fails](#when-a-job-fails).
 
-The Secret also carries `wait-for-jobs.sh`, which the example Plans do not use: as the workers
-Plan's `prepare` script it cordons a worker and waits (`WAIT_TIMEOUT_HOURS`, 40 by default) for
-Job pods and pods labelled `gluekube.io/drain-blocking=true` to end before the drain. It needs
-`SUC_NAMESPACE` set to the Plan's namespace
-(`{name: SUC_NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}`), or it waits for
-its own pod.
+The Secret still carries `wait-for-jobs.sh`. The example Plans do not use it, and removing it would
+start a patch round.
 
 ## One node at a time
 

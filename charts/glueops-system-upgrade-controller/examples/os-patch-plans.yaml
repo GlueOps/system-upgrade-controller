@@ -32,6 +32,9 @@ spec:
   # apt and reboot (the prepare script won't start the drain with less than
   # DISRUPTION_BUDGET_MINUTES left).
   # cluster: keep above (max gap between windows) + the workers Plan's drain.timeout + 8h.
+  # Keep one window day that the workers Plan does not have (friday here): after a worker's long
+  # drain this node has to wait for a window again, and on a shared day the next worker usually
+  # takes the lock first.
   jobActiveDeadlineSecs: 777600
   postCompleteDelay: "3m"        # let a rebooted node settle before the next one starts
   # cluster: the release channel, https://github.com/<org>/<repository>/releases/latest. Publishing a
@@ -73,8 +76,9 @@ spec:
       - name: HOLD_PACKAGES
         value: "kubeadm kubelet kubectl containerd.io docker-ce docker-ce-cli docker-buildx-plugin docker-compose-plugin docker-ce-rootless-extras"
 ---
-# Workers, one at a time: drain, patch, reboot if needed. The drain gives every pod its own
-# terminationGracePeriodSeconds to finish, so long-running work is protected by that setting.
+# Workers, one at a time: drain, patch, reboot if needed. The drain gives every pod up to
+# drain.gracePeriod to finish after SIGTERM, then the pod is killed: long-running work gets that
+# long and no longer.
 apiVersion: upgrade.cattle.io/v1
 kind: Plan
 metadata:
@@ -90,8 +94,8 @@ spec:
   concurrency: 1
   exclusive: true                # see the masters Plan
   # 9d: up to 7d for the next window + etcd (2h) + the lock (a control-plane node's drain, patch and
-  # reboot, ~3h) + this node's drain (drain.timeout, 25h) + apt and reboot (2h). cluster: keep above
-  # (max gap between windows) + drain.timeout + 8h.
+  # reboot, ~3h) + this node's drain (drain.timeout, 25h) + apt and reboot (2h).
+  # cluster: with another drain.gracePeriod, keep above (max gap between windows) + drain.timeout + 8h.
   jobActiveDeadlineSecs: 777600
   postCompleteDelay: "2m"
   # cluster: the release channel, https://github.com/<org>/<repository>/releases/latest. Publishing a
@@ -112,17 +116,23 @@ spec:
     deleteEmptydirData: true
     force: true
     ignoreDaemonSets: true
-    # cluster: above the longest terminationGracePeriodSeconds of the pods on these nodes (24h
-    # here). An evicted pod always gets its whole grace period; this is how long the drain waits
-    # for it. With less, the drain gives up and the Job uses up its retries.
+    # cluster: the hard cap, in seconds (24h). Every pod on the node gets SIGTERM when the drain
+    # starts and is killed this long after, whatever its own terminationGracePeriodSeconds says:
+    # a longer one is cut, and a shorter one is LENGTHENED, so a pod that ignores SIGTERM holds the
+    # node for the whole cap. Four settings follow it: timeout below, DISRUPTION_BUDGET_MINUTES,
+    # both Plans' jobActiveDeadlineSecs, and the `for` of the OSPatchNodeCordonedTooLong alert.
+    gracePeriod: 86400
+    # Pods are deleted, not evicted, so a PodDisruptionBudget cannot stop a patch round.
+    disableEviction: true
+    # cluster: gracePeriod + 1h. How long the drain waits for the pods to be gone.
     timeout: 25h
   prepare:
     image: alpine/k8s:1.35.9
     command: ["sh"]
     args: ["/host/run/glueops-core-system-upgrade-controller/secrets/os-patch-scripts/check-etcd.sh"]
     envs:
-      # what the drain, apt and the reboot must have left of jobActiveDeadlineSecs before the node
-      # is touched: drain.timeout + 2h
+      # cluster: drain.timeout + 2h, in minutes. What the drain, apt and the reboot must have left
+      # of jobActiveDeadlineSecs before the node is touched.
       - {name: DISRUPTION_BUDGET_MINUTES, value: "1620"}
   upgrade:
     image: ubuntu:24.04

@@ -245,6 +245,19 @@ If it is intended, update SHA256SUMS in the same commit and say so in the PR."
         [ "${held}" = 2 ] || die "both example Plans should hold ${script}: with PATCH_MODE=full nothing else keeps it back"
     done
     echo "ok: the example Plans hold every package upgrade.sh protects"
+    # the cap and what follows it are set by hand in four places
+    local cap timeout budget deadline
+    cap=$(sed -n 's/^    gracePeriod: \([0-9]*\)$/\1/p' "${plans}")
+    timeout=$(sed -n 's/^    timeout: \([0-9]*\)h$/\1/p' "${plans}" | tail -1)
+    budget=$(sed -n 's/.*{name: DISRUPTION_BUDGET_MINUTES, value: "\([0-9]*\)"}.*/\1/p' "${plans}")
+    [ -n "${cap}" ] && [ -n "${timeout}" ] && [ -n "${budget}" ] || die "could not read the workers Plan's gracePeriod, drain timeout or DISRUPTION_BUDGET_MINUTES"
+    [ "$((timeout * 3600))" = "$((cap + 3600))" ] || die "the workers Plan's drain.timeout should be its gracePeriod + 1h"
+    [ "${budget}" = "$((timeout * 60 + 120))" ] || die "the workers Plan's DISRUPTION_BUDGET_MINUTES should be its drain.timeout + 2h"
+    for deadline in $(sed -n 's/^  jobActiveDeadlineSecs: \([0-9]*\)$/\1/p' "${plans}"); do
+        [ "${deadline}" -ge "$((7 * 86400 + timeout * 3600 + 8 * 3600))" ] || die "jobActiveDeadlineSecs ${deadline} is below 7d + the workers Plan's drain.timeout + 8h"
+    done
+    [ "$(sed -n 's/^  jobActiveDeadlineSecs: .*/x/p' "${plans}" | wc -l)" = 2 ] || die "both example Plans should set jobActiveDeadlineSecs"
+    echo "ok: the workers Plan's cap, drain timeout, budget and both deadlines agree"
     NAMESPACE=elsewhere expect "osPatch in another namespace" "name: os-patch-lock" --set osPatch.enabled=true
     NAMESPACE=elsewhere expect "the alerts follow the release's namespace" 'kube_job_status_failed{namespace="elsewhere", job_name=~"apply-.*"}' \
         --set osPatch.enabled=true --set osPatch.prometheusRule.enabled=true
