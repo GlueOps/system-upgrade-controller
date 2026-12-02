@@ -31,7 +31,6 @@ type: Opaque
 data:
   prepare.sh: <files/os-patch>
   upgrade.sh: <files/os-patch>
-  window.sh: <files/os-patch>
 ---
 # Source: system-upgrade-controller/templates/configmap.yaml
 apiVersion: v1

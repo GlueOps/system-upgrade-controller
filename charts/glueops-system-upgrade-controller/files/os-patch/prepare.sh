@@ -1,9 +1,9 @@
 #!/bin/sh
 # The Plan's prepare step, before the node is patched and rebooted (upgrade.sh):
 #
-#   1. The gate: the Plan's window open (window.sh), etcd and every control plane healthy, and
-#      enough time left before the Job's deadline. A node whose drain began in an earlier attempt
-#      of this round does not wait for the window again: it is already out of service.
+#   1. The gate: etcd and every control plane healthy, and enough time left before the Job's
+#      deadline. The window is the controller's business: it starts no node outside it, and a node
+#      it has started finishes, at whatever hour.
 #   2. The drain, with a hard cap. For DRAIN_CAP_HOURS it is a normal drain: PodDisruptionBudgets
 #      are honoured and each pod has its own terminationGracePeriodSeconds. Then a last call
 #      without budgets. What is left after that is removed by the Plan's drain step, at once.
@@ -31,8 +31,9 @@ if [ -f "$STATE/done-${SYSTEM_UPGRADE_PLAN_NAME}-${SYSTEM_UPGRADE_PLAN_LATEST_HA
   exit 0
 fi
 
-# When this node's drain began, for this plan hash. It only counts while the node is still
-# cordoned: a node someone uncordoned to skip it starts from the beginning.
+# When this node's drain began, for this plan hash, so that a later attempt goes on with the same
+# cap. It only counts while the node is still cordoned: a node someone uncordoned to skip it
+# starts a new one.
 SINCE="$STATE/draining-since-${SYSTEM_UPGRADE_PLAN_NAME}-${SYSTEM_UPGRADE_PLAN_LATEST_HASH}"
 drain_began() {
   [ -s "$SINCE" ] &&
@@ -114,23 +115,13 @@ capped_drain() {
   echo "still not empty: the drain step removes what is left"
 }
 
-DIR=$(dirname "$0")
-. "$DIR/window.sh"
-
 # 1. The gate.
+wait_for_etcd
 if drain_began; then
-  echo "this node's drain began in an earlier attempt: not waiting for the window again"
-  wait_for_etcd
+  echo "this node's drain began in an earlier attempt: its cap goes on from there"
   began=$(cat "$SINCE")
 else
   rm -f "$SINCE"
-  # The etcd wait can outlast the window, so the window is checked again after it.
-  while :; do
-    wait_for_window
-    wait_for_etcd
-    in_window && break
-    echo "the window closed while waiting ($WINDOW_DESC)"
-  done
   began=$(date +%s)
 fi
 cap_end=$(( began + DRAIN_CAP_HOURS * 3600 ))

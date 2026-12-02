@@ -5,8 +5,7 @@ cluster by the [GlueOps fork](../../README.md#glueops-fork) of system-upgrade-co
 
 One Plan, `os-patch`, takes every node in turn, control-plane nodes and workers alike:
 
-1. **Gate.** The window is open, etcd and every control plane are healthy, and the Job has enough
-   time left.
+1. **Gate.** etcd and every control plane are healthy, and the Job has enough time left.
 2. **Drain**, with a hard cap (24h in the example): until the cap, PodDisruptionBudgets and each
    pod's own grace period are honoured; after it the node is emptied regardless (see
    [Long-running workloads](#long-running-workloads)).
@@ -14,7 +13,8 @@ One Plan, `os-patch`, takes every node in turn, control-plane nodes and workers 
    `apt-get dist-upgrade` on the host, with Kubernetes and the container runtime held back.
 4. **Reboot**, always. When the node is back it is uncordoned, and the next node starts.
 
-- No node starts outside the Plan's `window` (see [The window](#the-window)).
+- No node starts outside the Plan's `window`; one that has started finishes (see
+  [The window](#the-window)).
 - Only one node is down at a time (see [One node at a time](#one-node-at-a-time)).
 - A round, once a node has started on it, finishes before the next one begins.
 - A round starts when a release is published, and for no other reason in day-to-day use.
@@ -34,7 +34,7 @@ The scripts, in the order a node runs them:
 
 | Script | Step | What it does |
 |---|---|---|
-| `prepare.sh`, with `window.sh` | `prepare` | The gate (the window, control-plane nodes Ready, every etcd member healthy and as many voting members as control-plane nodes, time left before the Job's deadline), the capped drain, then the etcd and control-plane check once more. |
+| `prepare.sh` | `prepare` | The gate (control-plane nodes Ready, every etcd member healthy and as many voting members as control-plane nodes, time left before the Job's deadline), the capped drain, then the etcd and control-plane check once more. |
 | `upgrade.sh` | `upgrade` | Holds, `apt-get dist-upgrade`, the marker file, the reboot. |
 
 **Whoever can change the `os-patch-scripts` Secret runs code as root on every node at the next
@@ -79,9 +79,9 @@ or when it hits `jobActiveDeadlineSecs`. Then:
   dealt with,
 - a newer release **waits**: the round is not complete,
 - the node is **not retried** while the failed Job exists. The Job and its pod logs are kept for 7
-  days; after that the alert clears by itself, and the next change to the Plan, at whatever hour,
-  starts the node again. One that was never drained then waits for the window; one that was is
-  patched at once.
+  days. **After that the alert clears by itself, and the next change to the Plan, for example the
+  next release, starts the node again at whatever hour that is**: the controller still counts it
+  as started. Deal with a failed Job before then, or pause the Plan.
 
 Alerts: `OSPatchJobFailed` and `OSPatchNodeCordonedTooLong` (`osPatch.prometheusRule.enabled`).
 Nothing alerts on a Plan that is paused, abandoned or simply not finishing: look at the Plan when a
@@ -107,9 +107,8 @@ round seems late.
 2. **Fix the cause**, then choose one:
    - **Retry the node:** `kubectl -n $NS delete job <job>`, then
      `kubectl -n $NS rollout restart deploy/system-upgrade-controller`. The Job is recreated within
-     seconds, even outside the window: a node whose drain had begun carries on at once, and one
-     that was never drained waits for the window. (On a Plan that was paused or abandoned since the
-     failure, the Job is recreated at the next window instead.)
+     seconds and the node is patched, even outside the window. (On a Plan that was paused or
+     abandoned since the failure, the Job is recreated at the next window instead.)
    - **Skip this node for now:** `kubectl label node <node> gluekube.io/os-patch=disabled`,
      `kubectl uncordon <node>`, and `kubectl -n $NS delete job <job>`. The Plan moves on to its next
      node, and deleting the Job stops the alert and lets the node be patched once the label is
@@ -127,7 +126,7 @@ fails, the Plan stops, and the first alert is `OSPatchNodeCordonedTooLong` after
 the Job.
 
 **A Job whose pod is lost during the drain** (evicted, or its node goes away) starts again from the
-gate without waiting for the window again, and with what is left of its drain cap.
+gate, with what is left of its drain cap.
 
 ## Day to day
 
@@ -200,21 +199,19 @@ window:
   timeZone: "UTC"                           # an IANA name, e.g. Europe/Paris
 ```
 
-The controller starts no node outside the window. It does keep a node it has already started,
-and recreates that node's Job at any hour (after a failure, a Plan edit, a restart), so
-`prepare.sh` checks the window itself (`window.sh`) before it starts a node's drain, and again if
-it had to wait for etcd:
+The window decides when a node may **start**, and only the controller checks it. A node it has
+started finishes, whatever the hour:
 
-- **A node that has not begun to drain waits for the window**, however its Job came about.
-- **A node that has begun to drain carries on**, in the same attempt or a later one: it is out of
-  service already. A drain that waits hours for a pod to shut down patches and reboots the node
-  whenever that pod is done, which can be outside the window.
+- A node that started at the end of the window can wait for etcd, drain for as long as the cap,
+  and be patched and rebooted well after the window has closed.
+- A node whose Job is retried, or recreated after a failure or a Plan edit, carries on outside the
+  window too: the controller counts it as started from its first Job on, even if that Job failed
+  before it touched the node. So a failed Job left alone comes back at the next change to the
+  Plan, not at the next window (see [When a Job fails](#when-a-job-fails)).
 - The run after the reboot waits for nothing (the `done-*` marker): the node is uncordoned at once.
 
-A round can take several windows. Keep `jobActiveDeadlineSecs` above the longest wait (see the
-comment in `examples/os-patch-plans.yaml`). The script reads the window from the Plan on every
-check, so an edit applies to a node already waiting. Times are `HH:MM`; a 12-hour time or a time
-zone that is not in the node's `/usr/share/zoneinfo` fails the Job instead of guessing.
+To keep everything inside a quiet period, make the window shorter than that period by the cap, or
+pause the Plan.
 
 ## Long-running workloads
 
