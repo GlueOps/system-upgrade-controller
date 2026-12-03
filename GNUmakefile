@@ -39,9 +39,13 @@ fork-lint: ## golangci-lint and go fmt, in a container
 fork-chart-check: ## lint the chart, compare its default render with upstream's manifests, test its values
 	@./scripts/chart check
 
+.PHONY: fork-os-patch-test
+fork-os-patch-test: ## shellcheck and test the OS patching scripts, with stubs, in the images they run in
+	@./scripts/os-patch-test
+
 .PHONY: fork-check
-fork-check: ## lint, unit tests, the chart checks and the image build, concurrently
-	@$(MAKE) --no-print-directory -j4 --output-sync=target fork-lint fork-unit fork-chart-check fork-image
+fork-check: ## lint, unit tests, the chart and script checks and the image build, concurrently
+	@$(MAKE) --no-print-directory -j5 --output-sync=target fork-lint fork-unit fork-chart-check fork-os-patch-test fork-image
 
 .PHONY: fork-chart
 fork-chart: ## package the chart for release $(TAG) into dist/chart/

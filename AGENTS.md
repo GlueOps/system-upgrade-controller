@@ -60,10 +60,10 @@ Two things are published, both by release tag `<upstream tag>-glueops.<N>`:
 - With default values the fork's chart renders exactly upstream's manifests (CI checks this). A GlueOps
   preference goes in the consumer's values, not in the chart's defaults; GlueKube OS patching is in the
   chart but off by default (`osPatch.enabled`).
-- Never change, reformat or re-save the scripts in `charts/glueops-system-upgrade-controller/files/os-patch/`
-  as a side effect. The Plans hash the Secret built from them, so one changed byte starts a patch round
-  on every node of every cluster that upgrades to the chart. A deliberate change updates `SHA256SUMS` in
-  the same commit and is called out in the PR.
+- The scripts in `charts/glueops-system-upgrade-controller/files/os-patch/` drain, patch and reboot
+  production nodes. A change to one comes with a case in `test/os-patch/` and is called out in the PR.
+  The example Plan mounts their Secret with `ignoreUpdates: true`, so a changed script starts no patch
+  round and is first used by the next round; never take that setting out of the example.
 - No behaviour change other than the patches listed under "What this is". Each makes its decisions in pure
   functions with unit tests under `pkg/upgrade/plan/`, keeps any controller code in a file of its own
   under `pkg/upgrade/` (not unit tested: keep it thin), is called from as few lines of `handle_upgrade.go` as it takes, and has an e2e
@@ -106,9 +106,10 @@ Two things are published, both by release tag `<upstream tag>-glueops.<N>`:
 | `scripts/image-exists` | tells the image workflows whether a tag is already on GHCR |
 | `package/Dockerfile` | upstream's, with `unit-test`, `golangci-lint` and `validate` stages appended |
 | `charts/glueops-system-upgrade-controller/` | the fork's chart. `crds/` holds the generated CRD plus one Argo CD annotation, written by `scripts/chart crd` |
-| `charts/glueops-system-upgrade-controller/files/os-patch/` | GlueKube OS patching: the scripts for the `os-patch-scripts` Secret (checksums in `SHA256SUMS`) and the alerts |
+| `charts/glueops-system-upgrade-controller/files/os-patch/` | GlueKube OS patching: the scripts for the `os-patch-scripts` Secret (`prepare.sh`: the etcd gate and the capped drain; `upgrade.sh`: holds, dist-upgrade, reboot) and the alerts |
+| `test/os-patch/`, `scripts/os-patch-test` | tests of those scripts with stubs for kubectl, apt and reboot, run in the images the example Plan uses, plus shellcheck |
 | `charts/glueops-system-upgrade-controller/examples/os-patch-values.yaml` | the values GlueOps deploys with; `os-patch-rendered.yaml` beside it records what they render, and CI fails if that changes (`scripts/chart rendered` rewrites it) |
-| `charts/glueops-system-upgrade-controller/OS-PATCHING.md`, `examples/os-patch-plans.yaml` | the OS patching runbook (the alerts link to it) and the two example Plans. Keep both in step with the README's fork section |
+| `charts/glueops-system-upgrade-controller/OS-PATCHING.md`, `examples/os-patch-plans.yaml` | the OS patching runbook (the alerts link to it) and the example Plan. Keep both in step with the README's fork section |
 | `scripts/chart` | checks, packages, pushes and pulls the chart. Holds the helm pin |
 | `.github/workflows/test.yml`, `image.yml`, `dev-image.yml`, `cleanup.yml` | the only workflows; upstream's are deleted |
 
@@ -117,7 +118,8 @@ Two things are published, both by release tag `<upstream tag>-glueops.<N>`:
 | Command | What it does |
 |---|---|
 | `make fork-image` | build `ghcr.io/glueops/system-upgrade-controller:dev` for this machine |
-| `make fork-check` | golangci-lint, `go fmt`, unit tests, the chart checks and the image build, concurrently, in containers |
+| `make fork-check` | golangci-lint, `go fmt`, unit tests, the chart checks, the OS patching script tests and the image build, concurrently, in containers |
+| `make fork-os-patch-test` | the OS patching scripts only: shellcheck, then `upgrade.sh` in `ubuntu:24.04` and `prepare.sh` in `alpine/k8s`, against stubs |
 | `make fork-chart-check` | the chart only: `helm lint`, its default render against `kustomize build .`, its CRD against the generated one, and tests of its values |
 | `make fork-chart TAG=<tag>` | package the chart for a release into `dist/chart/` |
 | `make e2e-k3d` | build once, then every e2e worker in parallel, each on its own k3d cluster (1 server, 3 agents) |
@@ -335,15 +337,61 @@ Resync report checklist:
   Argo CD needs (`Prune=false,Delete=false`) is built in.
 - In `extraObjects`, maps are rendered as written and only strings are templates, so content such as
   Prometheus' `{{ $labels.x }}` needs no escaping.
-- GlueKube OS patching (scripts Secret, its two roles, alerts) is in the chart behind `osPatch.*`.
-  GlueOps installs it in namespace `glueops-core-system-upgrade-controller`; it renders in any namespace
-  (a chart user asked, 2026-12-02), where the workers Plan must set `SUC_NAMESPACE` (the example Plan takes it from the pod's namespace), because
-  `wait-for-jobs.sh` defaults to GlueOps' namespace and the scripts are not changed for this. The scripts were taken unchanged from
-  GlueOps/old-system-upgrade-controller at `a6a938f`, which is what was deployed, so moving a cluster to
-  the chart starts no round. `window.sh` is redundant with the patched controller but stays until it is
-  removed on purpose. The runbook the alerts point to
-  (`OS-PATCHING.md`) and the example Plans (`examples/os-patch-plans.yaml`) are in the chart's
-  directory; the Plans follow a release channel and are not installed by the chart.
+- GlueKube OS patching (scripts Secret, its role, alerts) is in the chart behind `osPatch.*`. GlueOps
+  installs it in namespace `glueops-core-system-upgrade-controller`; it renders in any namespace (a chart
+  user asked, 2026-12-02). The runbook the alerts point to (`OS-PATCHING.md`) and the example Plan
+  (`examples/os-patch-plans.yaml`) are in the chart's directory; the Plan follows a release channel and
+  is not installed by the chart. The owner's decisions of 2026-12-02, for a first rollout (nothing was
+  deployed from the chart before):
+  - **One Plan for all nodes**, `concurrency: 1`. The controller then keeps one node down at a time by
+    itself, and a failed node keeps its turn; the earlier two Plans needed a Lease (`lock.sh`) for that,
+    and control-plane nodes could be starved by workers. Nodes go in no particular order.
+  - **A hard cap on the drain**, `DRAIN_CAP_HOURS` (24, per cluster), instead of waiting for Job pods:
+    budgets and each pod's own grace period count until the cap (the drain is started again if it fails
+    before that), then a 10 minute last call without budgets, then nothing more is waited for and the
+    reboot ends what is left. Nothing is deleted with a grace period of 0: measured on a real cluster,
+    that removes a pod's record while its process still runs (its `deletionTimestamp` is the delete
+    time plus the grace period, so `skipWaitForDeleteTimeout` does not pass it over), and a StatefulSet
+    would start a second copy. All of it is in `prepare.sh`; the Plan only cordons (`cordon: true`), because the controller's own drain
+    step would also run for a node that is already patched and empty it without notice. The controller's drain settings alone
+    cannot do this: `drain.gracePeriod` lengthens short grace periods, `skipWaitForDeleteTimeout` does
+    not cut a wait that has begun, and a second delete with a shorter grace period does not stop a
+    container that is already shutting down (all tested on k3d).
+  - **A full `apt-get dist-upgrade`**, with no security-only mode. `upgrade.sh` holds kubeadm, kubelet,
+    kubectl, containerd.io and the Docker packages itself and stops if a hold fails. `cri-tools` and
+    `kubernetes-cni` are not held: within a pkgs.k8s.io minor repository they only get small bumps, and
+    kubeadm's own instructions do not hold them either.
+  - **Always reboot** a patched node, changed or not: simpler and surer than deciding from package lists.
+  - **`ignoreUpdates: true`** on the scripts Secret: only a release starts a round.
+  - **The scripts do not check the Plan's window.** The owner's rule: the window decides when a node
+    starts, and a node the controller has started finishes, whatever the hour. That includes a node
+    whose Job is retried or recreated, even one that failed before it was drained: left alone, it
+    comes back at the next change to the Plan. A second window check in the scripts (the original
+    `window.sh`) was removed, restored and removed again on 2026-12-02; do not bring it back without
+    the owner.
+  - **The drain cap belongs to the round, not to an attempt**: `prepare.sh` notes on the node when the
+    drain began, and a later attempt goes on from there while the node is still cordoned.
+  - **etcd is checked again after the drain**, because a drain of up to the cap makes the first check
+    old; unhealthy for 2 hours then fails that attempt with the node cordoned.
+  - Tested: the scripts against stubs in CI (`test/os-patch/`, 162 assertions), and on 2026-12-02 on
+    throwaway kubeadm clusters (Hetzner, Ubuntu 24.04, Kubernetes 1.35, stacked etcd; three with 3
+    control planes each, one with a single control plane): the etcd gate with real certificates;
+    workers and control-plane nodes patched and
+    rebooted (19 packages upgraded, the Kubernetes packages held by the script); a one-hour cap with
+    a budget that allowed nothing, a pod ignoring SIGTERM and a Job pod with a 2h grace period; a
+    patch pod deleted mid-drain; a closed window; a control plane NotReady and the runbook's retry; a
+    worker rigged to come back with a broken network plugin (the round stopped); a StatefulSet pod
+    still shutting down after the last call (one copy throughout); a chart upgrade with changed
+    scripts (no round); two releases (a round each, the one published mid-round waited); a patched
+    node picked up again (no drain, no reboot); a state directory with no room for the done marker
+    (the Job failed with the node cordoned, not labelled and not rebooted, and the runbook's retry
+    finished it once space was freed); `apt-get` and `dpkg` killed while configuring (19 packages
+    left unconfigured: that pod used up its tries and failed, the Job's next pod repaired the
+    node with `dpkg --configure -a`, patched and rebooted it). The last full round ran the final
+    chart and the example Plan as shipped. Not tested live: a real 24h drain, GlueKube's own node
+    images, and the alerts in a real Prometheus.
+- When `apt-get update` cannot reach a repository, the Job fails after its retries and the node stays
+  cordoned until a person recovers it. The owner accepts this (2026-12-02).
 - Test builds (`sha-*` images, `0.0.0-sha-*` charts) are deleted after 5 days by `cleanup.yml`, using
   dataaxiom/ghcr-cleanup-action pinned by commit. Do not widen its tag patterns: releases must never match.
 - Every pushed branch commit also gets an untested chart, version `0.0.0-sha-<full commit>`, which

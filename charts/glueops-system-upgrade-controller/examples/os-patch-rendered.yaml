@@ -17,8 +17,9 @@ metadata:
   namespace: glueops-core-system-upgrade-controller
 ---
 # Source: system-upgrade-controller/templates/os-patch.yaml
-# Plans mount this Secret and hash its contents: any change to it, even one byte, starts a patch
-# round on every node. Argo CD must never prune or delete it while a Job could be running.
+# The Plan mounts this Secret on every node it patches. Argo CD must never prune or delete it while
+# a Job could be running. A Plan that mounts it without ignoreUpdates also hashes it, and then any
+# change to it starts a patch round.
 apiVersion: v1
 kind: Secret
 metadata:
@@ -28,11 +29,8 @@ metadata:
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
 type: Opaque
 data:
-  check-etcd.sh: <files/os-patch>
-  lock.sh: <files/os-patch>
+  prepare.sh: <files/os-patch>
   upgrade.sh: <files/os-patch>
-  wait-for-jobs.sh: <files/os-patch>
-  window.sh: <files/os-patch>
 ---
 # Source: system-upgrade-controller/templates/configmap.yaml
 apiVersion: v1
@@ -41,7 +39,7 @@ metadata:
   name: default-controller-env
   namespace: glueops-core-system-upgrade-controller
 data:
-  SYSTEM_UPGRADE_JOB_KUBECTL_IMAGE: "rancher/kubectl:v1.35.6"
+  SYSTEM_UPGRADE_JOB_KUBECTL_IMAGE: "rancher/kubectl:v1.35.6@sha256:4f097593e791b1b5e4a67f74cef838034975384789ac87defa3aff50c1c8061f"
   SYSTEM_UPGRADE_CONTROLLER_DEBUG: "false"
   SYSTEM_UPGRADE_CONTROLLER_LEADER_ELECT: "true"
   SYSTEM_UPGRADE_CONTROLLER_THREADS: "2"
@@ -202,7 +200,7 @@ subjects:
   namespace: glueops-core-system-upgrade-controller
 ---
 # Source: system-upgrade-controller/templates/os-patch.yaml
-# etcdctl runs inside the etcd static pods (check-etcd.sh).
+# etcdctl runs inside the etcd static pods (prepare.sh).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -212,19 +210,6 @@ rules:
   - apiGroups: [""]
     resources: ["pods/exec"]
     verbs: ["create"]
----
-# Source: system-upgrade-controller/templates/os-patch.yaml
-# The os-patch-lock Lease (lock.sh). Upstream only allows get/update on its own Lease.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: os-patch-lock
-  namespace: glueops-core-system-upgrade-controller
-rules:
-  - apiGroups: ["coordination.k8s.io"]
-    resources: ["leases"]
-    resourceNames: ["os-patch-lock"]
-    verbs: ["get", "update"]
 ---
 # Source: system-upgrade-controller/templates/rbac.yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -270,21 +255,6 @@ subjects:
     name: glueops-core-system-upgrade-controller
     namespace: glueops-core-system-upgrade-controller
 ---
-# Source: system-upgrade-controller/templates/os-patch.yaml
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: os-patch-lock
-  namespace: glueops-core-system-upgrade-controller
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: os-patch-lock
-subjects:
-  - kind: ServiceAccount
-    name: glueops-core-system-upgrade-controller
-    namespace: glueops-core-system-upgrade-controller
----
 # Source: system-upgrade-controller/templates/rbac.yaml
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -316,7 +286,7 @@ spec:
     metadata:
       annotations:
         # the controller reads its settings only at start
-        checksum/config: e41ee161fb9149fb6de2b5a28c0e442342ddafc91e4308793632e1e26b1a09b9
+        checksum/config: afcec9cf114ebbaef59a7f82495e0701516ac1d91bb412a714a1ea38cb0fa0f0
       labels:
         app.kubernetes.io/component: controller
         app.kubernetes.io/name: system-upgrade-controller
@@ -432,32 +402,36 @@ spec:
   groups:
     - name: os-patching
       rules:
-        # A failed Job leaves its node cordoned and stops every other node of that Plan.
+        # A failed Job stops the Plan, and leaves its node cordoned if it failed after the drain
+        # began. The metric is the Job's Failed condition, not its failed pods: every reboot costs a
+        # Job one pod.
         # Failed Jobs are kept 7 days (SYSTEM_UPGRADE_JOB_TTL_SECONDS_AFTER_FINISH).
         - alert: OSPatchJobFailed
           expr: |
-            kube_job_status_failed{namespace="glueops-core-system-upgrade-controller", job_name=~"apply-.*"} > 0
+            kube_job_failed{namespace="glueops-core-system-upgrade-controller", job_name=~"apply-.*", condition="true"} > 0
           labels:
             severity: critical
           annotations:
             summary: "OS patch Job {{ $labels.job_name }} failed"
             description: >-
-              Its node is still cordoned and the Plan is stuck until someone acts.
+              The Plan is stuck until someone acts, and the node may still be cordoned.
               See
               https://github.com/GlueOps/system-upgrade-controller/blob/main/charts/glueops-system-upgrade-controller/OS-PATCHING.md#when-a-job-fails
 
-        # Catches what the alert above can't: a Job deleted before anyone looked, or one still
-        # waiting. A worker can be cordoned for WAIT_TIMEOUT_HOURS (40h), then until the next window
-        # (up to 7d), so a normal round stays under 9d.
+        # Catches what the alert above can't: a Job deleted before anyone looked, or a node
+        # that never came back. A node is cordoned for its drain (up to the Plan's
+        # DRAIN_CAP_HOURS, 24h in the example), apt and the reboot. The time here is the chart's
+        # osPatch.prometheusRule.cordonedFor: keep it above that DRAIN_CAP_HOURS + 5h.
         - alert: OSPatchNodeCordonedTooLong
           expr: |
-            kube_node_spec_unschedulable == 1
-          for: 9d
+            max by (node) (last_over_time(kube_node_spec_unschedulable[15m])) == 1
+          for: 2d
           labels:
             severity: warning
           annotations:
-            summary: "Node {{ $labels.node }} has been cordoned for more than 9 days"
+            summary: "Node {{ $labels.node }} has been cordoned for more than 2d"
             description: >-
-              Possibly left behind by a failed or deleted OS patch Job.
+              Possibly a drain that cannot finish, a node that did not come back, or a failed or
+              deleted OS patch Job.
               See
               https://github.com/GlueOps/system-upgrade-controller/blob/main/charts/glueops-system-upgrade-controller/OS-PATCHING.md#when-a-job-fails

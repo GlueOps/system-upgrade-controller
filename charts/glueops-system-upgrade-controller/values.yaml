@@ -19,7 +19,7 @@ kubectl:
     override: ""
 
 serviceAccount:
-  name: system-upgrade     # Plans name it in spec.serviceAccountName; changing it re-runs every Plan
+  name: ""                 # "" names it after the release namespace. Plans name it in spec.serviceAccountName; changing it re-runs every Plan
 
 resources: {}              # for example: {requests: {cpu: 10m, memory: 64Mi}, limits: {memory: 256Mi}}
 podAnnotations: {}
@@ -51,11 +51,13 @@ namespace:
 # rendered as a template first (it can use .Release, .Values and so on).
 extraObjects: []
 
-# GlueKube OS patching: the os-patch-scripts Secret that GlueOps' Plans mount, and the roles its
-# scripts need. See the README, also for what the Plans need in a namespace other than
-# glueops-core-system-upgrade-controller; examples/os-patch-values.yaml has the full set of values
-# GlueOps deploys with.
+# GlueKube OS patching: the os-patch-scripts Secret that GlueOps' Plan mounts, and the role its
+# scripts need. See the README; it works in any namespace. examples/os-patch-values.yaml has the
+# full set of values GlueOps deploys with.
 osPatch:
   enabled: false
   prometheusRule:
     enabled: false         # alerts; only where the PrometheusRule CRD exists, or the install fails
+    # How long a node may stay cordoned before OSPatchNodeCordonedTooLong fires. Keep it above the
+    # Plan's DRAIN_CAP_HOURS + 5h.
+    cordonedFor: 2d

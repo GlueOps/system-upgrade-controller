@@ -5,4 +5,4 @@ Check the controller:
   kubectl -n {{ .Release.Namespace }} rollout status deployment/system-upgrade-controller
   kubectl -n {{ .Release.Namespace }} logs deployment/system-upgrade-controller
 
-Plans in this namespace must use serviceAccountName: {{ .Values.serviceAccount.name }}
+Plans in this namespace must use serviceAccountName: {{ include "system-upgrade-controller.serviceAccountName" . }}

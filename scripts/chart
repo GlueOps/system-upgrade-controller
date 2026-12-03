@@ -174,6 +174,9 @@ EOF
     local values=(--values "${OUT}/check/values.yaml")
     expect "serviceAccount.name on the ServiceAccount, the Deployment and the bindings" "serviceAccountName: custom-sa" "${values[@]}"
     [ "$(grep -c 'name: custom-sa$' "${OUT}/check/case.yaml")" = 4 ] || die "serviceAccount.name should appear on the ServiceAccount and three binding subjects"
+    NAMESPACE=elsewhere expect "with no serviceAccount.name, the ServiceAccount is named after the namespace" "serviceAccountName: elsewhere"
+    [ "$(grep -c 'name: elsewhere$' "${OUT}/check/case.yaml")" = 4 ] || die "the namespace should name the ServiceAccount and three binding subjects"
+    NAMESPACE=elsewhere expect "an empty serviceAccount.name is the namespace" "serviceAccountName: elsewhere" --set serviceAccount.name=
     expect "resources" "memory: 64Mi" "${values[@]}"
     expect "podAnnotations" 'example.com/rev: "2"' "${values[@]}"
     expect "a large number in config stays a plain integer" 'SYSTEM_UPGRADE_JOB_TTL_SECONDS_AFTER_FINISH: "2592000"' "${values[@]}"
@@ -210,12 +213,7 @@ os-patch-rendered() {
 
 # GlueKube OS patching: off by default, and with GlueOps' values it deploys the scripts unchanged.
 check-os-patch() {
-    local dir="${CHART}/files/os-patch" changed="starts a patch round on every cluster that upgrades to this chart.
-If it is intended, update SHA256SUMS in the same commit and say so in the PR."
-    (cd "${dir}" && sha256sum --quiet -c SHA256SUMS) || die "a script in ${dir} changed. That ${changed}"
-    diff <(cd "${dir}" && ls -- *.sh) <(awk '{print $2}' "${dir}/SHA256SUMS") ||
-        die "the scripts in ${dir} are not the ones listed in SHA256SUMS. Adding or removing one ${changed}"
-
+    local dir="${CHART}/files/os-patch"
     local NAMESPACE=glueops-core-system-upgrade-controller values=(--values "${CHART}/examples/os-patch-values.yaml") script
     helm lint --strict "${CHART}" --namespace "${NAMESPACE}" "${values[@]}" >/dev/null
     expect "the Secret is kept by Argo CD" "argocd.argoproj.io/sync-options: Prune=false,Delete=false" "${values[@]}" --show-only templates/os-patch.yaml
@@ -227,15 +225,36 @@ If it is intended, update SHA256SUMS in the same commit and say so in the PR."
             die "$(basename "${script}") does not reach the Secret byte for byte"
     done
     echo "ok: the Secret holds exactly the scripts, byte for byte"
-    expect "the roles the scripts need" "name: os-patch-etcd-check" "${values[@]}"
-    expect "the roles are bound to the ServiceAccount from values" "name: another-sa" "${values[@]}" \
+    expect "the role the scripts need" "name: os-patch-etcd-check" "${values[@]}"
+    expect "the role is bound to the ServiceAccount from values" "name: another-sa" "${values[@]}" \
         --set serviceAccount.name=another-sa --show-only templates/os-patch.yaml
-    [ "$(grep -c 'name: another-sa$' "${OUT}/check/case.yaml")" = 2 ] || die "both os-patch RoleBindings should name the ServiceAccount from values"
     expect "the alerts keep Prometheus' own templating" '{{ $labels.job_name }}' "${values[@]}"
-    expect "the alerts can be left out" "name: os-patch-lock" "${values[@]}" --set osPatch.prometheusRule.enabled=false
+    expect "the alerts can be left out" "name: os-patch-etcd-check" "${values[@]}" --set osPatch.prometheusRule.enabled=false
     ! grep -q PrometheusRule "${OUT}/check/case.yaml" || die "osPatch.prometheusRule.enabled=false should render no PrometheusRule"
-    NAMESPACE=elsewhere expect "osPatch in another namespace" "name: os-patch-lock" --set osPatch.enabled=true
-    NAMESPACE=elsewhere expect "the alerts follow the release's namespace" 'kube_job_status_failed{namespace="elsewhere", job_name=~"apply-.*"}' \
+
+    # the example Plan: what it runs exists, and the numbers that follow the cap agree
+    local plan="${CHART}/examples/os-patch-plans.yaml" cap deadline
+    [ "$(grep -c '^kind: Plan$' "${plan}")" = 1 ] || die "the example should be one Plan: two Plans can take two nodes down together"
+    grep -qx '  concurrency: 1' "${plan}" || die "the example Plan should patch one node at a time"
+    for script in $(sed -n 's|.*/os-patch-scripts/\([a-z-]*\.sh\)"\].*|\1|p' "${plan}"); do
+        [ -f "${dir}/${script}" ] || die "the example Plan runs ${script}, which is not in ${dir}"
+    done
+    grep -q '/os-patch-scripts/prepare\.sh"\]$' "${plan}" && grep -q '/os-patch-scripts/upgrade\.sh"\]$' "${plan}" ||
+        die "the example Plan should run prepare.sh and upgrade.sh"
+    grep -qx '      ignoreUpdates: true' "${plan}" || die "the example Plan should mount the scripts with ignoreUpdates: a chart upgrade must not start a round"
+    cap=$(sed -n 's/^      - {name: DRAIN_CAP_HOURS, value: "\([0-9][0-9]*\)"}$/\1/p' "${plan}")
+    deadline=$(sed -n 's/^  jobActiveDeadlineSecs: \([0-9][0-9]*\) *\(#.*\)\{0,1\}$/\1/p' "${plan}")
+    [ -n "${cap}" ] && [ -n "${deadline}" ] || die "could not read the example Plan's DRAIN_CAP_HOURS or jobActiveDeadlineSecs"
+    [ "${deadline}" -ge "$((cap * 3600 + 86400))" ] || die "jobActiveDeadlineSecs ${deadline} is below DRAIN_CAP_HOURS + 1d"
+    grep -qx '  cordon: true' "${plan}" && ! grep -q '^  drain:' "${plan}" ||
+        die "the example Plan should only cordon: prepare.sh drains, and a drain step would empty a node that is already patched"
+    [ "$(sed -n 's/^    cordonedFor: \([0-9]*\)d$/\1/p' "${CHART}/values.yaml")" -ge "$(((cap + 5 + 23) / 24))" ] || die "osPatch.prometheusRule.cordonedFor in values.yaml is below the example Plan's DRAIN_CAP_HOURS + 5h"
+    echo "ok: the example Plan's scripts exist, and its cap and deadline agree"
+    expect "the cordoned alert's time is a value" "for: 3d" "${values[@]}" --set osPatch.prometheusRule.cordonedFor=3d
+    grep -qF "for more than 3d" "${OUT}/check/case.yaml" || die "the cordoned alert's summary should name osPatch.prometheusRule.cordonedFor"
+    expect-failure "a cordonedFor that is not a duration" "osPatch.prometheusRule.cordonedFor must be" "${values[@]}" --set osPatch.prometheusRule.cordonedFor=soon
+    NAMESPACE=elsewhere expect "osPatch in another namespace" "name: os-patch-etcd-check" --set osPatch.enabled=true
+    NAMESPACE=elsewhere expect "the alerts follow the release's namespace" 'kube_job_failed{namespace="elsewhere", job_name=~"apply-.*", condition="true"}' \
         --set osPatch.enabled=true --set osPatch.prometheusRule.enabled=true
     ! grep -q "${NAMESPACE}" "${OUT}/check/case.yaml" || die "a release in another namespace should not name ${NAMESPACE}"
 
