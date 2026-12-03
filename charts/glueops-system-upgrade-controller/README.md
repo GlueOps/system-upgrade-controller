@@ -28,7 +28,7 @@ helm install system-upgrade oci://ghcr.io/glueops/system-upgrade-controller/syst
 | `image.registry` / `repository` / `tag` / `digest` | `ghcr.io` / `glueops/system-upgrade-controller` / the chart's release / none | With a `digest` (`sha256:…`) the image is pulled by digest; the tag is kept in the reference only if `tag` is set |
 | `image.override` | none | A full image reference; the four keys above are then ignored |
 | `kubectl.image.*` | `rancher/kubectl:v1.30.3` | Same five keys. This image runs cordon and drain: keep it within one minor version of the cluster |
-| `serviceAccount.name` | `system-upgrade` | Plans name it in `spec.serviceAccountName`; changing it re-runs every Plan |
+| `serviceAccount.name` | the release's namespace | Plans name it in `spec.serviceAccountName`; changing it re-runs every Plan. Empty or not set, it is named after the namespace the release is installed in |
 | `resources`, `podAnnotations` | empty | For the controller pod |
 | `config` | upstream's | Controller settings by `SYSTEM_UPGRADE_*` name. Read only when the controller starts, so the pod restarts when they change. `null` leaves a key out |
 | `namespace.create`, `namespace.labels`, `namespace.annotations` | `false`, the pod security label, none | See below |
@@ -76,8 +76,8 @@ leave the switch off, or the whole install or Argo CD sync fails.
 
 - GlueOps installs the release in namespace `glueops-core-system-upgrade-controller`, and the example
   Plan is written for it. Any other namespace works, and the alerts follow the release's namespace,
-  with the example Plan's `namespace` changed, and `serviceAccountName` if `serviceAccount.name`
-  differs.
+  with the example Plan's `namespace` and `serviceAccountName` changed: the ServiceAccount is named after
+  the namespace unless `serviceAccount.name` is set.
 - [examples/os-patch-values.yaml](examples/os-patch-values.yaml) is the full set of values GlueOps
   deploys with. [examples/os-patch-rendered.yaml](examples/os-patch-rendered.yaml) records what the
   chart renders with it, and CI keeps that in step.

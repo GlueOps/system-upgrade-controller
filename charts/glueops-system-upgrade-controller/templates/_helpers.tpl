@@ -50,3 +50,8 @@ override wins; otherwise a digest pins the image, with the tag kept only if one 
 {{- define "system-upgrade-controller.kubectlImage" -}}
 {{- include "system-upgrade-controller.image" (dict "image" .Values.kubectl.image "defaultTag" "" "name" "kubectl.image") -}}
 {{- end -}}
+
+{{/* serviceAccount.name, or the release's namespace when it is empty or not set. */}}
+{{- define "system-upgrade-controller.serviceAccountName" -}}
+{{- (.Values.serviceAccount).name | default .Release.Namespace | toString | trim -}}
+{{- end -}}

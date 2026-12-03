@@ -43,7 +43,7 @@ spec:
                     operator: "In"
                     values:
                       - "system-upgrade-controller"
-      serviceAccountName: {{ .Values.serviceAccount.name }}
+      serviceAccountName: {{ include "system-upgrade-controller.serviceAccountName" . }}
       tolerations:
         - key: "CriticalAddonsOnly"
           operator: "Exists"

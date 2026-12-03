@@ -6,8 +6,8 @@
 # OS-PATCHING.md next to the chart's README.
 #
 # In a namespace other than glueops-core-system-upgrade-controller, change the Plan's namespace.
-# serviceAccountName is the chart's serviceAccount.name. The paths under /run are directories on
-# the node and can stay.
+# serviceAccountName is the release's namespace, or the chart's serviceAccount.name if that is set.
+# The paths under /run are directories on the node and can stay.
 #
 # Editing the Plan while one of its Jobs runs can kill that Job in the middle of apt: read "Day to
 # day" in OS-PATCHING.md first.

@@ -42,7 +42,7 @@ roleRef:
   name: os-patch-etcd-check
 subjects:
   - kind: ServiceAccount
-    name: {{ .Values.serviceAccount.name }}
+    name: {{ include "system-upgrade-controller.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 {{- end }}
 {{- if .Values.osPatch.prometheusRule.enabled }}
