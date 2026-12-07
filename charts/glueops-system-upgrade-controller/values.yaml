@@ -27,6 +27,7 @@ podAnnotations: {}
 # Controller settings, by environment variable name. The controller reads them only when it starts,
 # so the pod is restarted when they change. Set a key to null to leave it out.
 # The kubectl image is set with kubectl.image above.
+# SYSTEM_UPGRADE_CONTROLLER_MANAGE_CRDS: "false" when something else installs the Plan CRD (see the README).
 config:
   SYSTEM_UPGRADE_CONTROLLER_DEBUG: "false"
   SYSTEM_UPGRADE_CONTROLLER_THREADS: "2"

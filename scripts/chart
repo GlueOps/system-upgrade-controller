@@ -186,6 +186,18 @@ EOF
     expect "the CRD is not templated" "kind: Deployment"
     ! grep -q CustomResourceDefinition "${OUT}/check/case.yaml" || die "the CRD belongs in crds/, where Helm never deletes it"
     expect "helm installs the CRD from crds/" "kind: CustomResourceDefinition" --include-crds
+
+    # SYSTEM_UPGRADE_CONTROLLER_MANAGE_CRDS=false: the controller only reads the CRD, so the ClusterRole may not write it
+    crd-verbs() { awk '/- customresourcedefinitions/{f=1;next} f&&/^- apiGroups:/{exit} f&&/^  - [a-z]+$/{print $2}' "${OUT}/check/case.yaml" | tr '\n' ' '; }
+    template >"${OUT}/check/case.yaml"
+    [ "$(crd-verbs)" = "get list watch create patch update " ] || die "by default the controller may write CRDs, as upstream: got $(crd-verbs)"
+    for v in --set-string --set; do
+        expect "MANAGE_CRDS=false ($v) reaches the controller" 'SYSTEM_UPGRADE_CONTROLLER_MANAGE_CRDS: "false"' "$v" config.SYSTEM_UPGRADE_CONTROLLER_MANAGE_CRDS=false
+        [ "$(crd-verbs)" = "get list watch " ] || die "MANAGE_CRDS=false ($v) must leave CRDs read-only: got $(crd-verbs)"
+    done
+    template --set-string config.SYSTEM_UPGRADE_CONTROLLER_MANAGE_CRDS=true >"${OUT}/check/case.yaml"
+    [ "$(crd-verbs)" = "get list watch create patch update " ] || die "MANAGE_CRDS=true must keep CRD writes: got $(crd-verbs)"
+    echo "ok: SYSTEM_UPGRADE_CONTROLLER_MANAGE_CRDS sets the ClusterRole's CRD verbs"
     expect "namespace.annotations" 'example.com/ns: "yes"' "${values[@]}"
     expect "namespace.labels default" "pod-security.kubernetes.io/enforce: privileged" "${values[@]}"
     expect "namespace.labels" "example.com/team: platform" --set namespace.create=true --set 'namespace.labels.example\.com/team=platform'

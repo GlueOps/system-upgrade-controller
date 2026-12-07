@@ -24,6 +24,7 @@ import (
 
 var (
 	debug, leaderElect                  bool
+	manageCRDs                          string
 	kubeConfig, masterURL, nodeName     string
 	namespace, name, serviceAccountName string
 	threads                             int
@@ -79,6 +80,13 @@ func main() {
 			Hidden:      true,
 			Destination: &serviceAccountName,
 		},
+		cli.StringFlag{
+			Name:        "manage-crds",
+			Usage:       "exactly false: never write the Plan CRD, wait for another installer's (GlueOps fork); anything else: upstream",
+			Value:       "true",
+			EnvVar:      "SYSTEM_UPGRADE_CONTROLLER_MANAGE_CRDS",
+			Destination: &manageCRDs,
+		},
 		cli.IntFlag{
 			Name:        "threads",
 			EnvVar:      "SYSTEM_UPGRADE_CONTROLLER_THREADS",
@@ -110,6 +118,7 @@ func Run(_ *cli.Context) {
 	if err != nil {
 		logrus.Fatal(err)
 	}
+	ctl.SkipCRDs = manageCRDs == "false"
 	ctx := signals.SetupSignalContext()
 	if err := ctl.Start(ctx, threads); err != nil {
 		logrus.Fatalf("Error starting: %v", err)

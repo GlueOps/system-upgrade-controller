@@ -55,6 +55,13 @@ That update replaces all of the CRD's labels and annotations, which is why they 
 The chart's copy carries `argocd.argoproj.io/sync-options: Prune=false,Delete=false`, so Argo CD never
 deletes the CRD, and puts the annotation back at each sync.
 
+Where something else installs the CRD (GlueOps' platform-crds bundle), set
+`config.SYSTEM_UPGRADE_CONTROLLER_MANAGE_CRDS: "false"` and leave the chart's copy out (`--skip-crds`,
+or `skipCrds: true` in an Argo CD Application). The controller then never writes the CRD: at start it
+waits up to a minute for it to be established and exits with an error if it is not, and its
+ClusterRole can only read CRDs. Turning the setting back on later is safe: the controller replaces the
+CRD with its own copy at the next start.
+
 ### The namespace
 
 Helm creates the release namespace itself, so `namespace.create` is off. Under Argo CD, turn it on to
