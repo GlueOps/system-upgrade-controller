@@ -100,7 +100,7 @@ Two things are published, both by release tag `<upstream tag>-glueops.<N>`:
 | `pkg/upgrade/plan/window.go`, `window_test.go` | the window gate as a pure function, and its table-driven unit tests |
 | `pkg/upgrade/plan/hold.go`, `hold_test.go`, `pkg/upgrade/hold.go` | the version hold: which nodes are in progress (pure, unit tested), and the controller method that lists the Plan's Jobs and reports what is held |
 | `pkg/upgrade/plan/round.go`, `round_test.go`, `pkg/upgrade/round.go` | the round rules, the check on what a channel answers and the two annotations (pure, unit tested), and the controller methods: asking the channel once per interval with a timeout, reporting what is held, stopping a Plan |
-| `pkg/upgrade/plan/crd.go`, `crd_test.go`, `pkg/upgrade/crd.go` | the `SYSTEM_UPGRADE_CONTROLLER_MANAGE_CRDS` setting: whether a CRD is established (pure, unit tested), and the controller method that registers the CRD as upstream does or, with the setting `false`, only waits for it. `main.go` holds the flag and `controller.go` the `SkipCRDs` field and the call |
+| `pkg/upgrade/crd.go` | the `SYSTEM_UPGRADE_CONTROLLER_MANAGE_CRDS` setting: registers the CRD as upstream does or, with the setting `false`, only waits for it to be established. `main.go` holds the flag and `controller.go` the `SkipCRDs` field and the call |
 | `pkg/upgrade/handle_upgrade.go` | the only upstream Go file edited for the behaviour patches: calls the hold before resolving a version, the channel wait, request and round rule where a channel version is resolved, and the stop and the gate after node selection |
 | `e2e/suite/plan_window_test.go` | the fork's e2e cases, one Ginkgo label per worker |
 | `GNUmakefile` | fork targets; includes upstream's `Makefile`, which is not edited. Holds `UPSTREAM_TAG` |
@@ -339,14 +339,18 @@ Resync report checklist:
   `helm upgrade` that no longer renders it. For the same reason its annotations are not values; the one
   Argo CD needs (`Prune=false,Delete=false`) is built in.
 - `SYSTEM_UPGRADE_CONTROLLER_MANAGE_CRDS` (owner's request, 2026-12-07) is a controller setting, not a
-  behaviour patch: it decides only who installs the Plan CRD. Not set, or anything but `false`, the
-  controller registers the CRD exactly as upstream, so the chart's default render stays upstream's.
+  behaviour patch: it decides only who installs the Plan CRD. Not set, or anything but exactly `false`
+  (it is a string, not a boolean: `0`, `False` or empty also mean upstream), the controller registers
+  the CRD exactly as upstream, so the chart's default render stays upstream's. The chart drops the
+  write verbs on exactly the same value.
   `false` is for GlueOps clusters, where the platform-crds bundle installs the CRD with server-side apply
   before Argo CD: upstream's full update at every start would drop the bundle's label and fight it for
   ownership. The controller then waits up to a minute for the CRD and fails to start without it, and the
   chart's ClusterRole drops `create`, `patch` and `update` on CRDs. GlueOps' values set it; its Argo CD
   Application sets `skipCrds: true`. No e2e worker covers it: the e2e framework deploys the controller
-  with defaults.
+  with defaults. The controller checks only that the CRD is established, not that it matches the
+  image's: a release that changes the Plan CRD must bump the platform-crds pin before or with the image,
+  or the API server silently drops the new fields.
 - In `extraObjects`, maps are rendered as written and only strings are templates, so content such as
   Prometheus' `{{ $labels.x }}` needs no escaping.
 - GlueKube OS patching (scripts Secret, its role, alerts) is in the chart behind `osPatch.*`. GlueOps

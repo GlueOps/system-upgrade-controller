@@ -1,11 +1,6 @@
 package upgrade
 
-// GlueOps fork: SYSTEM_UPGRADE_CONTROLLER_MANAGE_CRDS=false leaves the Plan CRD to another installer.
-//
-// Upstream creates or replaces the CRD at every start with a full update, which drops every label and
-// annotation another installer set on it and takes its fields over. Where the CRD is installed by
-// something else (GlueOps' platform-crds bundle, applied with server-side apply), the controller only
-// waits for it to be there and established, and fails to start if it is not.
+// GlueOps fork: SYSTEM_UPGRADE_CONTROLLER_MANAGE_CRDS=false leaves the Plan CRD to another installer (see AGENTS.md).
 
 import (
 	"context"
@@ -13,8 +8,9 @@ import (
 	"time"
 
 	"github.com/rancher/system-upgrade-controller/pkg/crds"
-	upgradeplan "github.com/rancher/system-upgrade-controller/pkg/upgrade/plan"
 	"github.com/sirupsen/logrus"
+	"k8s.io/apiextensions-apiserver/pkg/apihelpers"
+	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -49,13 +45,16 @@ func (ctl *Controller) waitForCRD(ctx context.Context) error {
 				}
 				return false, nil
 			}
-			if !upgradeplan.CRDEstablished(live) {
+			if !apihelpers.IsCRDConditionTrue(live, apiextv1.Established) {
 				last = fmt.Errorf("not established")
 				return false, nil
 			}
 			return true, nil
 		})
 		if err != nil {
+			if last == nil { // stopped before any answer, e.g. SIGTERM during the wait
+				last = err
+			}
 			return fmt.Errorf("CRD %s is not installed and established (%v): with SYSTEM_UPGRADE_CONTROLLER_MANAGE_CRDS=false it must be installed before the controller starts", c.Name, last)
 		}
 	}
