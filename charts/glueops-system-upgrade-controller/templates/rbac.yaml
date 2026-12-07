@@ -20,9 +20,12 @@ rules:
   - get
   - list
   - watch
+  {{- /* GlueOps fork: with SYSTEM_UPGRADE_CONTROLLER_MANAGE_CRDS=false the controller only reads the CRD */}}
+  {{- if ne (toString (index (.Values.config | default dict) "SYSTEM_UPGRADE_CONTROLLER_MANAGE_CRDS")) "false" }}
   - create
   - patch
   - update
+  {{- end }}
 - apiGroups:
   - ""
   resources:

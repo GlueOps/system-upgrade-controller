@@ -20,6 +20,8 @@ config:
   SYSTEM_UPGRADE_JOB_BACKOFF_LIMIT: "3"
   # keep a failed Job and its logs for 7 days, so it can be seen and alerted on
   SYSTEM_UPGRADE_JOB_TTL_SECONDS_AFTER_FINISH: "604800"
+  # the Plan CRD comes from GlueOps' platform-crds bundle, applied before Argo CD; the controller only reads it
+  SYSTEM_UPGRADE_CONTROLLER_MANAGE_CRDS: "false"
 
 # Deleting the Namespace takes the Plan and any running Job with it.
 namespace:

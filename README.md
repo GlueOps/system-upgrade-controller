@@ -16,6 +16,7 @@ upstream's, so existing Plans need no changes.
 | **Stopping by hand** | No equivalent. | `pause` and `abandon-round` annotations on the Plan. |
 | **Channel that never answers** | No timeout: the Plan stops. | 30 second timeout, then a retry. |
 | **How often the channel is asked** | On every sync once the polling interval has passed. | Once per polling interval (15 minutes). |
+| **Plan CRD** | Created, or replaced in full, at every start. Replacing it drops every label and annotation another installer set. | The same by default. With `SYSTEM_UPGRADE_CONTROLLER_MANAGE_CRDS=false` the controller never writes the CRD: it waits up to a minute at start for one installed by something else, and does not start without it. |
 | **Channel answer that is not a version** | Rolled out as a version: `releases` for a repository without releases, `latest` for a renamed one. | Refused with a `ResolveFailed` event. The Plan keeps the version it has. |
 
 The round rule applies to Plans with a `spec.channel`. A `spec.version` or Secret changed by hand is

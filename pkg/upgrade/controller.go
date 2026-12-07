@@ -51,6 +51,9 @@ type Controller struct {
 	clusterID   string
 	leaderElect bool
 
+	// SkipCRDs leaves the CRD to another installer (GlueOps fork, see crd.go).
+	SkipCRDs bool
+
 	coreFactory    *corectl.Factory
 	batchFactory   *batchctl.Factory
 	upgradeFactory *upgradectl.Factory
@@ -144,7 +147,7 @@ func (ctl *Controller) Start(ctx context.Context, threads int) error {
 	}
 	ctl.clusterID = fmt.Sprintf("%s", systemNS.UID)
 
-	if err := ctl.registerCRD(ctx); err != nil {
+	if err := ctl.setUpCRD(ctx); err != nil {
 		return err
 	}
 
