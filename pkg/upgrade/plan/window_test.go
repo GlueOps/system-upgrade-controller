@@ -133,6 +133,7 @@ var _ = Describe("FilterNodesForWindow", func() {
 		Entry("overnight: from Saturday into Sunday", []upgradeapiv1.Day{"saturday"}, "21:00", "03:00", "UTC", "2026-01-18 02:00:00", true),
 		Entry("overnight: into a new month", []upgradeapiv1.Day{"saturday"}, "21:00", "03:00", "UTC", "2026-02-01 02:00:00", true),
 		Entry("overnight: the night after the clocks went forward", []upgradeapiv1.Day{"sunday"}, "21:00", "03:00", "America/Los_Angeles", "2026-03-09 02:30:00", true),
+		Entry("overnight: the clocks went forward at midnight on the opening day", []upgradeapiv1.Day{"sunday"}, "21:00", "03:00", "America/Havana", "2026-03-09 00:30:00", true),
 		Entry("same day: inside", []upgradeapiv1.Day{"monday"}, "09:00", "15:00", "UTC", "2026-01-12 10:00:00", true),
 		Entry("same day: the next day", []upgradeapiv1.Day{"monday"}, "09:00", "15:00", "UTC", "2026-01-13 10:00:00", false),
 		Entry("same day: before start, the next day", []upgradeapiv1.Day{"monday"}, "09:00", "15:00", "UTC", "2026-01-13 08:00:00", false),

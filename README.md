@@ -4,7 +4,8 @@
 
 This is [rancher/system-upgrade-controller](https://github.com/rancher/system-upgrade-controller) with
 changes to when a Plan starts nodes and when it takes a new version. The Plan CRD and the manifests are
-upstream's, so existing Plans need no changes.
+upstream's, so existing Plans work unchanged, with one exception: a window over midnight on only some
+days of the week opens at other hours than upstream, so check its `days` (see the table).
 
 ### What is different
 

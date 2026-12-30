@@ -326,6 +326,13 @@ var _ = Describe("Plan Window", Label("window"), func() {
 
 		// This is the assertion that fails on unmodified upstream, which checks the current day.
 		waitForJobs(plan, 1, 90*time.Second, "REGRESSION: no Job was created after midnight in a window that opened the day before")
+
+		// The next spec runs on the same cluster, so no node may be left cordoned.
+		Eventually(e2e.GetPlan).WithArguments(plan.Name, metav1.GetOptions{}).WithTimeout(6*time.Minute).WithPolling(5*time.Second).
+			Should(WithTransform(complete.IsTrue, BeTrue()), "Plan did not complete")
+		for _, node := range workers() {
+			expectUpgraded(plan, node.Name)
+		}
 	})
 
 	It("does not open an overnight window in the early hours of its own day", Label("overnight"), func() {

@@ -132,7 +132,7 @@ Two things are published, both by release tag `<upstream tag>-glueops.<N>`:
 | `make e2e-k3d PARALLEL=1` | the same, one cluster at a time |
 | `make e2e-k3d CASE=per-node-gate` | one worker; add `FOCUS='<regex>'` to narrow it to matching specs |
 | `make e2e-k3d KEEP=1` | leave the clusters up; get a kubeconfig with `k3d kubeconfig get <name>` |
-| `make e2e-k3d-regression` | case f only. The others are `make e2e-k3d CASE=regression-guard`, `CASE=regression-round` and `CASE=regression-overnight` |
+| `make e2e-k3d-regression` | case f only. The others are `make e2e-k3d CASE=regression-guard`, `CASE=regression-round` and `CASE=regression-night` |
 | `make e2e-k3d-clean` | delete every `suc-e2e-*` cluster, test container and leftover image, from any run |
 
 `PARALLEL` defaults to the number of workers, capped by CPUs. A full parallel run takes about 7 minutes,
@@ -163,7 +163,7 @@ What each worker proves (the windows are real clock time, in UTC, built from the
 | `regression` | f | case b fails against the unmodified upstream image `rancher/system-upgrade-controller:$UPSTREAM_TAG` on the "Job was created after the window closed" assertion. If this worker fails, upstream has changed the window behaviour: stop and ask whether the patch is still needed |
 | `regression-guard` | | the first `version-guard` case fails against the unmodified upstream image on the "new version was adopted while a Job was upgrading a node" assertion. If this worker fails, upstream has changed how it adopts versions: stop and ask whether the hold is still needed |
 | `regression-round` | | the first `rounds` case fails against the unmodified upstream image on the "channel version was adopted before the round was complete" assertion. If this worker fails, upstream has changed how it follows a channel: stop and ask whether the round rule is still needed |
-| `regression-overnight` | | the first `overnight` case fails against the unmodified upstream image on the "no Job was created after midnight in a window that opened the day before" assertion. If this worker fails, upstream has changed how it reads `days`: stop and ask whether the patch is still needed |
+| `regression-night` | | the first `overnight` case fails against the unmodified upstream image on the "no Job was created after midnight in a window that opened the day before" assertion. If this worker fails, upstream has changed how it reads `days`: stop and ask whether the patch is still needed |
 
 A waiting Plan has an empty `status.applying`. The window's end time is inclusive through its whole second.
 
