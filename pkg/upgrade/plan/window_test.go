@@ -106,6 +106,39 @@ var _ = Describe("FilterNodesForWindow", func() {
 			nyWindow, at(3, 30, 0).In(time.FixedZone("UTC+9", 9*3600)), []string{}, []string{"a"}, []string{"a"}, upgradeplan.WindowProceed),
 	)
 
+	// 2026-01-12 is a Monday
+	DescribeTable("a window's days are the days it opens on",
+		func(days []upgradeapiv1.Day, start, end, zone, now string, wantOpen bool) {
+			loc, err := time.LoadLocation(zone)
+			Expect(err).ToNot(HaveOccurred())
+			at, err := time.ParseInLocation("2006-01-02 15:04:05", now, loc)
+			Expect(err).ToNot(HaveOccurred())
+			window := &upgradeapiv1.TimeWindowSpec{Days: days, StartTime: start, EndTime: end, TimeZone: zone}
+			want := upgradeplan.WindowWait
+			if wantOpen {
+				want = upgradeplan.WindowProceed
+			}
+			_, decision := upgradeplan.FilterNodesForWindow(window, false, nil, nodes("a"), at.UTC())
+			Expect(decision).To(Equal(want))
+		},
+		Entry("overnight: the hours before the first start are the day before's", []upgradeapiv1.Day{"monday"}, "21:00", "03:00", "America/Los_Angeles", "2026-01-12 01:00:00", false),
+		Entry("overnight: one second before start", []upgradeapiv1.Day{"monday"}, "21:00", "03:00", "America/Los_Angeles", "2026-01-12 20:59:59", false),
+		Entry("overnight: at start", []upgradeapiv1.Day{"monday"}, "21:00", "03:00", "America/Los_Angeles", "2026-01-12 21:00:00", true),
+		Entry("overnight: the last second of the day", []upgradeapiv1.Day{"monday"}, "21:00", "03:00", "America/Los_Angeles", "2026-01-12 23:59:59", true),
+		Entry("overnight: midnight", []upgradeapiv1.Day{"monday"}, "21:00", "03:00", "America/Los_Angeles", "2026-01-13 00:00:00", true),
+		Entry("overnight: at end, the next day", []upgradeapiv1.Day{"monday"}, "21:00", "03:00", "America/Los_Angeles", "2026-01-13 03:00:00", true),
+		Entry("overnight: one second after end", []upgradeapiv1.Day{"monday"}, "21:00", "03:00", "America/Los_Angeles", "2026-01-13 03:00:01", false),
+		Entry("overnight: the next evening", []upgradeapiv1.Day{"monday"}, "21:00", "03:00", "America/Los_Angeles", "2026-01-13 21:30:00", false),
+		Entry("overnight: two days in a row, the second night", []upgradeapiv1.Day{"mo", "2"}, "21:00", "03:00", "America/Los_Angeles", "2026-01-14 02:00:00", true),
+		Entry("overnight: from Saturday into Sunday", []upgradeapiv1.Day{"saturday"}, "21:00", "03:00", "UTC", "2026-01-18 02:00:00", true),
+		Entry("overnight: into a new month", []upgradeapiv1.Day{"saturday"}, "21:00", "03:00", "UTC", "2026-02-01 02:00:00", true),
+		Entry("overnight: the night after the clocks went forward", []upgradeapiv1.Day{"sunday"}, "21:00", "03:00", "America/Los_Angeles", "2026-03-09 02:30:00", true),
+		Entry("same day: inside", []upgradeapiv1.Day{"monday"}, "09:00", "15:00", "UTC", "2026-01-12 10:00:00", true),
+		Entry("same day: the next day", []upgradeapiv1.Day{"monday"}, "09:00", "15:00", "UTC", "2026-01-13 10:00:00", false),
+		Entry("same day: before start, the next day", []upgradeapiv1.Day{"monday"}, "09:00", "15:00", "UTC", "2026-01-13 08:00:00", false),
+		Entry("whole day: the next midnight", []upgradeapiv1.Day{"monday"}, "00:00", "23:59:59", "UTC", "2026-01-13 00:00:00", false),
+	)
+
 	It("matches applying nodes by hostname label, not node name", func() {
 		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
 			Name:   "node-1.example.com",

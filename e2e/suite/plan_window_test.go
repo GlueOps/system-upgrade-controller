@@ -302,6 +302,44 @@ var _ = Describe("Plan Window", Label("window"), func() {
 		}
 	})
 
+	// A window from noon to 06:00 the next day, opening only on the current day plus openDay, in a time zone
+	// where it is between 01:00 and 02:00 now: the clock is in the hours after midnight at any time of day.
+	overnightWindow := func(openDay int) *upgradeapiv1.TimeWindowSpec {
+		offset := 1 - now().Hour()
+		if offset < -12 {
+			offset += 24
+		}
+		local := now().Add(time.Duration(offset) * time.Hour)
+		return &upgradeapiv1.TimeWindowSpec{
+			Days:      []upgradeapiv1.Day{upgradeapiv1.Day(strings.ToLower(local.AddDate(0, 0, openDay).Weekday().String()))},
+			StartTime: "12:00",
+			EndTime:   "06:00",
+			TimeZone:  fmt.Sprintf("Etc/GMT%+d", -offset), // these names have the sign reversed
+		}
+	}
+
+	It("keeps a window that opened yesterday open after midnight", Label("overnight", "overnight-open"), func() {
+		spec := newPlan("overnight-open-", "sleep 5")
+		spec.Spec.Window = overnightWindow(-1)
+		By(fmt.Sprintf("creating a Plan at %s with the window %+v", stamp(time.Now()), *spec.Spec.Window))
+		plan := createPlan(spec)
+
+		// This is the assertion that fails on unmodified upstream, which checks the current day.
+		waitForJobs(plan, 1, 90*time.Second, "REGRESSION: no Job was created after midnight in a window that opened the day before")
+	})
+
+	It("does not open an overnight window in the early hours of its own day", Label("overnight"), func() {
+		spec := newPlan("overnight-early-", "sleep 5")
+		spec.Spec.Window = overnightWindow(0)
+		By(fmt.Sprintf("creating a Plan at %s with the window %+v", stamp(time.Now()), *spec.Spec.Window))
+		plan := createPlan(spec)
+
+		expectWaiting(plan)
+		Consistently(jobCount(plan)).WithTimeout(settle).WithPolling(2*time.Second).
+			Should(BeZero(), "a Job was created before the window opened")
+		expectUntouched(plan)
+	})
+
 	It("lets an in-progress node retry a failed Job after the window closes", Label("failure-retry"), func() {
 		start := now().Add(-2 * time.Minute)
 		end := now().Add(time.Minute)

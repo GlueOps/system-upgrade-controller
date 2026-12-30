@@ -36,7 +36,7 @@ START=${START:-$(date +%s)}
 export RUN_ID START
 
 # worker name = cluster name suffix = Ginkgo label of the specs it runs
-WORKERS=(rounds per-node-gate no-window version-guard held-back failure-retry start-gate upstream regression regression-guard regression-round)
+WORKERS=(rounds per-node-gate no-window version-guard held-back failure-retry start-gate upstream overnight regression regression-guard regression-round regression-overnight)
 
 worker-filter() {
     case "$1" in
@@ -44,6 +44,7 @@ worker-filter() {
         regression) echo 'per-node-gate' ;;
         regression-guard) echo 'guard-running' ;;
         regression-round) echo 'round-held' ;;
+        regression-overnight) echo 'overnight-open' ;;
         *) echo "$1" ;;
     esac
 }
@@ -55,6 +56,7 @@ regression-marker() {
         regression) echo "REGRESSION: a Job was created after the window closed" ;;
         regression-guard) echo "REGRESSION: a new version was adopted while a Job was upgrading a node" ;;
         regression-round) echo "REGRESSION: a channel version was adopted before the round was complete" ;;
+        regression-overnight) echo "REGRESSION: no Job was created after midnight in a window that opened the day before" ;;
     esac
 }
 

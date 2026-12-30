@@ -218,8 +218,8 @@ the details and the limits.
 
 ```yaml
 window:
-  days: ["monday", "wednesday", "friday"]   # any of these days (OR), with the same hours each day
-  startTime: "09:00"                        # HH:MM; startTime > endTime runs over midnight
+  days: ["monday", "wednesday", "friday"]   # the days it opens on (OR), with the same hours each day
+  startTime: "09:00"                        # HH:MM; startTime > endTime runs into the next day
   endTime: "15:00"
   timeZone: "UTC"                           # an IANA name, e.g. Europe/Paris
 ```

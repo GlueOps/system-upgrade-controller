@@ -21,6 +21,34 @@ const (
 	WindowComplete
 )
 
+// windowContains tells whether the window is open. Its days are the days it opens on, so in a window that
+// runs over midnight the hours after midnight belong to the day before. TimeWindowSpec.Contains checks
+// them against the current day instead.
+func windowContains(window *upgradeapiv1.TimeWindowSpec, now time.Time) bool {
+	loc, err := time.LoadLocation(window.TimeZone)
+	if err != nil {
+		return false
+	}
+	now = now.In(loc)
+
+	everyDay := *window
+	everyDay.Days = []upgradeapiv1.Day{"su", "mo", "tu", "we", "th", "fr", "sa"}
+	if !everyDay.Contains(now) {
+		return false
+	}
+
+	openedOn := now.Day()
+	untilMidnight := everyDay
+	untilMidnight.EndTime = "23:59:59"
+	if !untilMidnight.Contains(now) {
+		openedOn-- // it is before today's start, so the window has been open since yesterday
+	}
+	wholeDay := *window
+	wholeDay.StartTime, wholeDay.EndTime = "00:00", "23:59:59"
+	// noon, because a clock change can make other times of the day not exist
+	return wholeDay.Contains(time.Date(now.Year(), now.Month(), openedOn, 12, 0, 0, 0, loc))
+}
+
 // FilterNodesForWindow applies the Plan's time window as a per-node start gate.
 // Inside the window, or when no window is set, every selected node is kept.
 // Outside it, or when the Plan is paused, only nodes whose hostname is already in applying are kept, so that
@@ -29,7 +57,7 @@ func FilterNodesForWindow(window *upgradeapiv1.TimeWindowSpec, paused bool, appl
 	if len(selected) == 0 {
 		return nil, WindowComplete
 	}
-	if !paused && (window == nil || window.Contains(now)) {
+	if !paused && (window == nil || windowContains(window, now)) {
 		return selected, WindowProceed
 	}
 	var kept []*corev1.Node
