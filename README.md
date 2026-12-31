@@ -4,13 +4,15 @@
 
 This is [rancher/system-upgrade-controller](https://github.com/rancher/system-upgrade-controller) with
 changes to when a Plan starts nodes and when it takes a new version. The Plan CRD and the manifests are
-upstream's, so existing Plans need no changes.
+upstream's, so existing Plans work unchanged, with one exception: a window over midnight on only some
+days of the week opens at other hours than upstream, so check its `days` (see the table).
 
 ### What is different
 
 | | Upstream v0.21.1 | This fork |
 |---|---|---|
 | **Window** (`spec.window`) | Checked only before the first node. Once a rollout has begun, nodes keep starting after the window closes. | Checked before every node. A node that is being upgraded finishes; the rest wait for the next window and the Plan reports `Waiting`. |
+| **Window over midnight** (`startTime` later than `endTime`) | `days` is checked against the current day: `monday`, 21:00 to 03:00, is open on Monday from 00:00 to 03:00 and from 21:00 to midnight. | `days` are the days the window opens on: the same window is open from Monday 21:00 to Tuesday 03:00. |
 | **New version or Secret while a node is being upgraded** | Adopted at once. A second upgrade of that node is queued behind the running one. | Waits at least until that node is done. |
 | **Newer version from a `spec.channel`, mid-round** | Adopted the next time the channel is asked. | Waits until the Plan is `Complete`, however many windows that takes. A failed Job does not release it. Of several released meanwhile, only the newest gets a round. |
 | **Stopping by hand** | No equivalent. | `pause` and `abandon-round` annotations on the Plan. |
@@ -63,6 +65,9 @@ alone, also when the Job is deleted.
 
 - **Timing.** The channel is asked every 15 minutes while it can be reached, so a release, or
   abandoning a round, takes effect up to 15 minutes later.
+- **A window over midnight.** List only the days it opens on. With `monday` and `tuesday`, 21:00 to
+  03:00, it is open on Monday night and on Tuesday night. `timeZone` is an IANA name, such as
+  `America/Los_Angeles`.
 - **A fix before the window.** A release replaces an earlier one that no node has started on, so a fix
   published at least 15 minutes before the window opens is what the nodes get.
 - **Do not delete a release to stop a round.** Clusters that adopted it carry on, and the release

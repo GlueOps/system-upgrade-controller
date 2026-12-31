@@ -2,7 +2,7 @@
 
 ## What this is
 
-[rancher/system-upgrade-controller](https://github.com/rancher/system-upgrade-controller) plus three
+[rancher/system-upgrade-controller](https://github.com/rancher/system-upgrade-controller) plus four
 behaviour patches:
 
 1. **Window gate.** A Plan's `spec.window` is a per-node start gate. Upstream checks the window only
@@ -40,6 +40,9 @@ behaviour patches:
    event: one that cannot be a label value, or that is a part of the channel URL, which is what
    upstream makes of a renamed repository (`latest`) or one without releases (`releases`). A captive portal or proxy that redirects to some
    other one-word path is not caught.
+4. **Overnight windows.** `spec.window.days` are the days a window opens on, so `monday`, 21:00 to 03:00,
+   is open from Monday 21:00 to Tuesday 03:00. Upstream checks the current day: that window is open on
+   Monday from 00:00 to 03:00 and from 21:00 to midnight. Windows within one day are the same in both.
 
 `git diff "$(sed -n 's/^UPSTREAM_TAG := //p' GNUmakefile)" main` shows everything the fork changes today.
 
@@ -97,7 +100,7 @@ Two things are published, both by release tag `<upstream tag>-glueops.<N>`:
 
 | Path | What |
 |---|---|
-| `pkg/upgrade/plan/window.go`, `window_test.go` | the window gate as a pure function, and its table-driven unit tests |
+| `pkg/upgrade/plan/window.go`, `window_test.go` | the window gate and the days of an overnight window as pure functions, and their table-driven unit tests |
 | `pkg/upgrade/plan/hold.go`, `hold_test.go`, `pkg/upgrade/hold.go` | the version hold: which nodes are in progress (pure, unit tested), and the controller method that lists the Plan's Jobs and reports what is held |
 | `pkg/upgrade/plan/round.go`, `round_test.go`, `pkg/upgrade/round.go` | the round rules, the check on what a channel answers and the two annotations (pure, unit tested), and the controller methods: asking the channel once per interval with a timeout, reporting what is held, stopping a Plan |
 | `pkg/upgrade/crd.go` | the `SYSTEM_UPGRADE_CONTROLLER_MANAGE_CRDS` setting: registers the CRD as upstream does or, with the setting `false`, only waits for it to be established. `main.go` holds the flag and `controller.go` the `SkipCRDs` field and the call |
@@ -129,7 +132,7 @@ Two things are published, both by release tag `<upstream tag>-glueops.<N>`:
 | `make e2e-k3d PARALLEL=1` | the same, one cluster at a time |
 | `make e2e-k3d CASE=per-node-gate` | one worker; add `FOCUS='<regex>'` to narrow it to matching specs |
 | `make e2e-k3d KEEP=1` | leave the clusters up; get a kubeconfig with `k3d kubeconfig get <name>` |
-| `make e2e-k3d-regression` | case f only. The other two are `make e2e-k3d CASE=regression-guard` and `CASE=regression-round` |
+| `make e2e-k3d-regression` | case f only. The others are `make e2e-k3d CASE=regression-guard`, `CASE=regression-round` and `CASE=regression-night` |
 | `make e2e-k3d-clean` | delete every `suc-e2e-*` cluster, test container and leftover image, from any run |
 
 `PARALLEL` defaults to the number of workers, capped by CPUs. A full parallel run takes about 7 minutes,
@@ -152,6 +155,7 @@ What each worker proves (the windows are real clock time, in UTC, built from the
 | | c | when the window is moved to reopen, the remaining nodes are upgraded and the Plan completes |
 | `failure-retry` | d | a pod that fails just before the window closes is retried in the same Job after it closes, succeeds, and the node is uncordoned; a version change while the Plan then waits starts no node |
 | `no-window` | e | a Plan without a window goes through all nodes back to back and never waits |
+| `overnight` | | after midnight, a window that opened the day before is still open, and one that opens later the same day is not open yet. The window's time zone is chosen so that it is between 01:00 and 02:00 there whenever the spec runs |
 | `held-back` | | with concurrency 2, a node held back while another is still running starts within a minute of the window reopening. This guards the controller's one-minute re-check; a node status update in that minute would also start the node, so a pass is strong but not absolute proof |
 | `version-guard` | | a version change while a node is being upgraded is held: the Job is untouched, no second Job appears, the node ends on the version it was being upgraded to, and only then is the new version adopted and rolled out, with one `Held` event and the hold message gone. A node whose Job failed does not hold a new version back and is retried with it. Deleting the Job of a held Plan lets the new version through at the one-minute re-check |
 | `rounds` | | with a channel: a version released mid-round is held while the Plan is paused with a node done, the Plan says `Paused` and starts nothing, and after the pause is removed the round finishes before a round for the new version runs. An abandoned round starts no further node and the new version is adopted without it completing. A channel version is not adopted while a node's Job has failed, until the round is abandoned. Of two versions released mid-round only the newer gets a round. A channel answer that is not a version is refused with a `ResolveFailed` event. Not covered by any spec: that the channel is asked only once per interval, that a failed request is retried, and that a stopped Plan leaves a failed node alone |
@@ -159,6 +163,7 @@ What each worker proves (the windows are real clock time, in UTC, built from the
 | `regression` | f | case b fails against the unmodified upstream image `rancher/system-upgrade-controller:$UPSTREAM_TAG` on the "Job was created after the window closed" assertion. If this worker fails, upstream has changed the window behaviour: stop and ask whether the patch is still needed |
 | `regression-guard` | | the first `version-guard` case fails against the unmodified upstream image on the "new version was adopted while a Job was upgrading a node" assertion. If this worker fails, upstream has changed how it adopts versions: stop and ask whether the hold is still needed |
 | `regression-round` | | the first `rounds` case fails against the unmodified upstream image on the "channel version was adopted before the round was complete" assertion. If this worker fails, upstream has changed how it follows a channel: stop and ask whether the round rule is still needed |
+| `regression-night` | | the first `overnight` case fails against the unmodified upstream image on the "no Job was created after midnight in a window that opened the day before" assertion. If this worker fails, upstream has changed how it reads `days`: stop and ask whether the patch is still needed |
 
 A waiting Plan has an empty `status.applying`. The window's end time is inclusive through its whole second.
 
@@ -247,8 +252,8 @@ git checkout -b "resync/$NEW" origin/main
 git merge --no-ff "$NEW"
 ```
 
-- d. Conflicts: resolve each patch by intent (per-node start gate; no new version while a node is in
-  progress; a round stays on one channel version), not by forcing the old diff. If upstream changed or
+- d. Conflicts: resolve each patch by intent (per-node start gate; an overnight window belongs to
+  the day it opens on; no new version while a node is in progress; a round stays on one channel version), not by forcing the old diff. If upstream changed or
   fixed the window logic, the way the status handler adopts a version in `handle_upgrade.go`, or how a
   channel is resolved in `plan.go`, stop and ask the owner whether that patch is
   still needed. A deleted workflow that upstream edited resolves with `git rm`. Take upstream's
@@ -278,7 +283,7 @@ Resync report checklist:
 - [ ] New upstream tag: ...   Previous: ...
 - [ ] Merged the release tag (not master) into main by PR, with a merge commit
 - [ ] Patch conflicts: none / re-applied by intent (describe)
-- [ ] Upstream window, version-adoption and channel logic unchanged (all three regression workers still pass)
+- [ ] Upstream window, version-adoption and channel logic unchanged (all four regression workers still pass)
 - [ ] go.mod, go.sum and charts/system-upgrade-controller (if present) identical to the upstream tag
 - [ ] Chart check passes (default render equals upstream's manifests)
 - [ ] README "What is different" table: upstream version in its header and each upstream cell still true
@@ -291,6 +296,9 @@ Resync report checklist:
 
 ## Decisions
 
+- The days of a window are the days it opens on, always, with no setting (2026-12-30). An existing Plan with
+  an overnight window on some days of the week opens at other hours than before; one that lists every day
+  does not change.
 - Everything lands on `main` by PR; upstream comes in by merging a release tag, never by rebase.
 - The Waiting event text is upstream's and stays, although it also appears mid-rollout.
 - The `rounds` specs set `SYSTEM_UPGRADE_PLAN_POLLING_INTERVAL` to 61 seconds on their controller (it
