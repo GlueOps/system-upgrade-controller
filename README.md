@@ -102,7 +102,8 @@ alone, also when the Job is deleted.
 | Image | `ghcr.io/glueops/system-upgrade-controller:<upstream tag>-glueops.<N>`. Public: no pull secret needed. |
 | Helm chart | `oci://ghcr.io/glueops/system-upgrade-controller/system-upgrade-controller`, version `<upstream tag without its v>-glueops.<N>`. Installs the image of the same release. See [the chart's README](charts/glueops-system-upgrade-controller/README.md). |
 | Test builds | Every commit pushed to a branch gets an untested image `sha-<commit>` and chart `0.0.0-sha-<commit>`. Both are deleted after 5 days. |
-| Not published | A GitHub Release, a `latest` tag. |
+| Release notes | On the [GitHub Release](https://github.com/GlueOps/system-upgrade-controller/releases) of each version from `v0.21.1-glueops.6` on. From `v0.21.1-glueops.8` on, anything to check before upgrading is at the top. |
+| Not published | A `latest` tag. |
 
 Releases are the [`-glueops.<N>` tags](https://github.com/GlueOps/system-upgrade-controller/tags). Any
 chart under `charts/system-upgrade-controller` is Rancher's and is not what this fork ships. Building,

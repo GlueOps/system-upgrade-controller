@@ -53,9 +53,12 @@ Two things are published, both by release tag `<upstream tag>-glueops.<N>`:
   `<tag without its v>`, which installs that image by default, plus a test version
   `0.0.0-sha-<full commit>` for every commit pushed to a branch.
 
+Each release also gets a GitHub Release with its notes, made by hand.
+
 ## Hard rules
 
-- An image and one chart. No GitHub Release, no release assets, never a `latest` tag.
+- An image and one chart, plus a GitHub Release that holds only the notes: no release assets, never a
+  `latest` image tag.
 - The fork's chart is `charts/glueops-system-upgrade-controller/` (chart name `system-upgrade-controller`),
   built from upstream's `manifests/`. `charts/system-upgrade-controller/`, once upstream ships it, is
   Rancher's own chart: it binds cluster-admin and hard-codes `cattle-system`. Never edit, install or
@@ -230,7 +233,12 @@ git tag "$T" && git push origin "$T"                # one tag, never --tags
 gh run watch --repo "$R" "$(gh run list --repo "$R" --workflow image.yml --limit 1 --json databaseId -q '.[0].databaseId')"
 docker logout ghcr.io && docker pull "ghcr.io/glueops/system-upgrade-controller:$T"
 make fork-pull-chart TAG="$T"                       # the chart, anonymously
+gh release create "$T" --repo "$R" --verify-tag --title "$T" --generate-notes \
+  --notes-start-tag "<previous -glueops release>" --notes-file "<file with what to check before upgrading, or leave out>"
 ```
+
+Create the GitHub Release by hand, last, when the image and the chart both pull. Its notes are the only
+changelog: if existing Plans or values behave differently after the upgrade, say at the top what to check.
 
 ## Resync with a new upstream release
 
@@ -292,6 +300,7 @@ Resync report checklist:
 - [ ] make fork-check and make e2e-k3d pass (paste the summary table; note any known-flake re-run)
 - [ ] Tag <tag>-glueops.1 pushed from main; image workflow green; digest: ...
 - [ ] Anonymous pull works for the image and for the chart
+- [ ] GitHub Release created, with what to check before upgrading at the top of its notes
 ```
 
 ## Decisions
